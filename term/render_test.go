@@ -17,6 +17,8 @@ func TestWidth(t *testing.T) {
 		"a\tb":        6,
 		"x​y":         2,
 		"🎉":           2,
+		"❤️":          2,
+		"❤":           1,
 		"":            0,
 		"Flow · 2012": 11,
 	} {
@@ -36,6 +38,8 @@ func TestCut(t *testing.T) {
 		{"日本語", 3, "日"},
 		{"日本語", 4, "日本"},
 		{"ab", 5, "ab"},
+		{"a❤️b", 2, "a"},
+		{"a❤️b", 3, "a❤️"},
 	} {
 		if got := Cut(c.s, c.w); got != c.want {
 			t.Errorf("Cut(%q, %d) = %q, want %q", c.s, c.w, got, c.want)
@@ -97,5 +101,15 @@ func TestDrawDiff(t *testing.T) {
 	wide := draw(t, tm, []Line{Text("日本", Plain), Text("wOrld", Plain)})
 	if !strings.Contains(wide, "日本") {
 		t.Errorf("wide chars: %q", wide)
+	}
+}
+
+func TestEmojiPresentationOccupiesTwoCells(t *testing.T) {
+	tm := &Term{width: 4, height: 1}
+	_ = draw(t, tm, []Line{
+		{{Text: "│❤️"}, {Text: "│", St: Style{Bold: true}}},
+	})
+	if row := tm.prev[0]; row[1].s != "❤️" || row[2].s != "" || row[3].s != "│" {
+		t.Fatalf("emoji moved the closing border: %+v", row)
 	}
 }

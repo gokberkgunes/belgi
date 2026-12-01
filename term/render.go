@@ -145,22 +145,24 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 		if y < len(lines) {
 		segs:
 			for _, s := range lines[y] {
-				for _, r := range Clean(s.Text) {
-					w := RuneWidth(r)
+				for text := Clean(s.Text); len(text) > 0; {
+					size, w := nextGlyph(text)
+					glyph := text[:size]
+					text = text[size:]
 					if w == 0 { // combining mark: rides on the cell before
 						if x > 0 {
 							i := x - 1
 							if row[i].s == "" && i > 0 {
 								i--
 							}
-							row[i].s += string(r)
+							row[i].s += glyph
 						}
 						continue
 					}
 					if x+w > t.width {
 						break segs
 					}
-					row[x] = cell{string(r), s.St}
+					row[x] = cell{glyph, s.St}
 					if w == 2 {
 						row[x+1] = cell{"", s.St}
 					}

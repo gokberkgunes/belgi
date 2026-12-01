@@ -1,6 +1,10 @@
 package term
 
-import "unicode"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // wide are the ranges drawn two cells wide: East Asian wide and full
 // width letters and the common emoji blocks. Close enough for titles.
@@ -47,11 +51,25 @@ func RuneWidth(r rune) int {
 	return 1
 }
 
+// nextGlyph consumes a rune and any following emoji-presentation selector.
+// Keeping them together gives drawing and clipping the same cell count.
+func nextGlyph(s string) (size, width int) {
+	r, size := utf8.DecodeRuneInString(s)
+	width = RuneWidth(r)
+	const emojiPresentation = "\ufe0f"
+	if width > 0 && strings.HasPrefix(s[size:], emojiPresentation) {
+		return size + len(emojiPresentation), 2
+	}
+	return size, width
+}
+
 // Width is how many cells a string takes once cleaned.
 func Width(s string) int {
 	n := 0
-	for _, r := range Clean(s) {
-		n += RuneWidth(r)
+	for s = Clean(s); len(s) > 0; {
+		size, width := nextGlyph(s)
+		n += width
+		s = s[size:]
 	}
 	return n
 }
@@ -60,12 +78,13 @@ func Width(s string) int {
 func Cut(s string, w int) string {
 	n := 0
 	s = Clean(s)
-	for i, r := range s {
-		rw := RuneWidth(r)
-		if n+rw > w {
+	for i := 0; i < len(s); {
+		size, width := nextGlyph(s[i:])
+		if n+width > w {
 			return s[:i]
 		}
-		n += rw
+		n += width
+		i += size
 	}
 	return s
 }

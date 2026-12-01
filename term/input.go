@@ -223,16 +223,16 @@ func decodeEscape(b []byte, expired bool) (Event, int) {
 			}
 		}
 		if expired || len(b) >= maxSequence {
+			if len(b) == 2 {
+				return key("esc"), 1
+			}
 			return key("esc"), min(len(b), maxSequence)
 		}
 		return Event{}, 0
 	default:
-		// Treat Alt+key as Escape.
-		if !expired && !utf8.FullRune(b[1:]) {
-			return Event{}, 0
-		}
-		_, n := utf8.DecodeRune(b[1:])
-		return key("esc"), n + 1
+		// Alt+key and a quick Escape followed by a key have the same
+		// encoding. Deliver both keys so the application can decide.
+		return key("esc"), 1
 	}
 }
 

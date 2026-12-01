@@ -13,7 +13,11 @@ func TestDecode(t *testing.T) {
 		used    int
 	}{
 		{in: "\x1b", expired: true, want: key("esc"), used: 1},
+		{in: "\x1ba", want: key("esc"), used: 1},
+		{in: "\x1bc", want: key("esc"), used: 1},
 		{in: "\x1b["},
+		{in: "\x1b[", expired: true, want: key("esc"), used: 1},
+		{in: "\x1bO", expired: true, want: key("esc"), used: 1},
 		{in: "\x1b[Bj", want: key("down"), used: 3},
 		{in: "\x1bOA", want: key("up"), used: 3},
 		{in: "\x1b[Z", want: key("shift-tab"), used: 3},

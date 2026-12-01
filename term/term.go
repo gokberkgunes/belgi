@@ -3,6 +3,7 @@ package term
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +20,8 @@ var errInactive = errors.New("belgi: terminal is inactive")
 // methods from a single goroutine. Use Open to start a session.
 type Term struct {
 	in, outFD int
+	ownsOut   bool
+	ctx       context.Context
 	out       *bufio.Writer
 	old       *term.State
 	resize    chan os.Signal
@@ -37,14 +40,26 @@ type Term struct {
 // Open enters raw mode, switches to the alternate screen, and enables
 // focus events and bracketed paste. Call Close to restore the terminal.
 func Open() (*Term, error) {
+	return OpenContext(context.Background())
+}
+
+// OpenContext opens a terminal session whose output can be interrupted by
+// canceling ctx. Call Close to restore the terminal after cancellation.
+func OpenContext(ctx context.Context) (*Term, error) {
+	fd, owned, err := outputFD(int(os.Stdout.Fd()))
+	if err != nil {
+		return nil, err
+	}
 	t := &Term{
-		in:     int(os.Stdin.Fd()),
-		outFD:  int(os.Stdout.Fd()),
-		out:    bufio.NewWriterSize(os.Stdout, 1<<16),
-		resize: make(chan os.Signal, 1),
+		in:      int(os.Stdin.Fd()),
+		outFD:   fd,
+		ownsOut: owned,
+		ctx:     ctx,
+		out:     bufio.NewWriterSize(outputWriter{ctx: ctx, fd: fd}, 1<<16),
+		resize:  make(chan os.Signal, 1),
 	}
 	if err := t.enter(); err != nil {
-		return nil, err
+		return nil, errors.Join(err, t.closeOutput())
 	}
 	signal.Notify(t.resize, unix.SIGWINCH)
 	return t, nil
@@ -82,14 +97,30 @@ func (t *Term) leave() error {
 	t.pasting = false
 	t.paste = nil
 	t.partialUntil = time.Time{}
-	displayErr := t.write("\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l")
-	return errors.Join(displayErr, term.Restore(t.in, old))
+	restoreErr := term.Restore(t.in, old)
+	// A canceled or blocked frame must not delay restoring the TTY.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	const reset = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
+	_, displayErr := (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(reset))
+	if t.ctx.Err() != nil && errors.Is(displayErr, context.DeadlineExceeded) {
+		displayErr = nil
+	}
+	return errors.Join(displayErr, restoreErr)
 }
 
 // Close restores the terminal. It may be called more than once.
 func (t *Term) Close() error {
 	signal.Stop(t.resize)
-	return t.leave()
+	return errors.Join(t.leave(), t.closeOutput())
+}
+
+func (t *Term) closeOutput() error {
+	if !t.ownsOut {
+		return nil
+	}
+	t.ownsOut = false
+	return unix.Close(t.outFD)
 }
 
 // Suspend restores the terminal while fn runs, then resumes the session.

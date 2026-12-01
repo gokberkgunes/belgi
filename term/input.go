@@ -1,0 +1,280 @@
+package term
+
+import (
+	"bytes"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
+)
+
+// EventKind identifies the source of an input event.
+type EventKind uint8
+
+const (
+	EventKey EventKind = iota + 1
+	EventResize
+	EventFocusIn
+	EventFocusOut
+	EventTimeout
+	EventDeviceAttributes
+	EventCellSize
+	EventPaste
+	pasteStart
+)
+
+// Event carries one terminal input event. Text holds the key for EventKey
+// and the semicolon-delimited parameters for EventDeviceAttributes.
+// EventPaste carries up to 64 KiB of UTF-8 clipboard text in Text.
+type Event struct {
+	Kind EventKind
+	Text string
+}
+
+const (
+	// Wait briefly for an escape sequence or UTF-8 character split across
+	// reads before interpreting standalone Escape or incomplete input.
+	inputDelay = 35 * time.Millisecond
+	// SIGWINCH is delivered via a Go channel. Bound each poll so a signal
+	// delivered to another thread still causes a prompt resize event.
+	resizePoll = 50 * time.Millisecond
+)
+
+// Next waits for input. A positive wait limits how long it blocks, after
+// which it returns EventTimeout. A nonpositive wait has no deadline.
+// Printable keys are returned as runes in Text. Special keys use names
+// such as "enter", "esc", "down", "pgdn", "shift-tab", and "ctrl-c".
+func (t *Term) Next(wait time.Duration) (Event, error) {
+	if t.old == nil {
+		return Event{}, errInactive
+	}
+	var deadline time.Time
+	if wait > 0 {
+		deadline = time.Now().Add(wait)
+	}
+	fds := []unix.PollFd{{Fd: int32(t.in), Events: unix.POLLIN}}
+	var buf [256]byte
+	for {
+		select {
+		case <-t.resize:
+			t.refreshSize()
+			t.prev = nil
+			return Event{Kind: EventResize}, nil
+		default:
+		}
+
+		now := time.Now()
+		pause := resizePoll
+		for len(t.input) > 0 {
+			if t.pasting {
+				if event := t.readPaste(); event.Kind != 0 {
+					return event, nil
+				}
+				break
+			}
+			expired := !t.partialUntil.IsZero() && !now.Before(t.partialUntil)
+			event, used := decode(t.input, expired)
+			if used == 0 {
+				if t.partialUntil.IsZero() {
+					t.partialUntil = now.Add(inputDelay)
+				}
+				pause = min(pause, t.partialUntil.Sub(now))
+				break
+			}
+			t.input = t.input[used:]
+			t.partialUntil = time.Time{}
+			if event.Kind == pasteStart {
+				t.pasting = true
+				continue
+			}
+			if event.Kind == EventCellSize {
+				if !t.setCellSize(event.Text) {
+					continue
+				}
+				event.Text = ""
+			}
+			if event.Kind != 0 {
+				return event, nil
+			}
+		}
+
+		if !deadline.IsZero() {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return Event{Kind: EventTimeout}, nil
+			}
+			pause = min(pause, remaining)
+		}
+		ms := int((pause + time.Millisecond - 1) / time.Millisecond)
+		n, err := unix.Poll(fds, ms)
+		if err == unix.EINTR || n == 0 && err == nil {
+			continue
+		}
+		if err != nil {
+			return Event{}, err
+		}
+		if fds[0].Revents&unix.POLLIN == 0 {
+			return Event{}, io.EOF
+		}
+		n, err = unix.Read(t.in, buf[:])
+		switch {
+		case err == unix.EINTR || err == unix.EAGAIN:
+		case err != nil:
+			return Event{}, err
+		case n == 0:
+			return Event{}, io.EOF
+		default:
+			t.input = append(t.input, buf[:n]...)
+		}
+	}
+}
+
+func (t *Term) readPaste() Event {
+	end := []byte("\x1b[201~")
+	n := bytes.Index(t.input, end)
+	if n < 0 {
+		// Retain a partial delimiter for the next read.
+		left := min(len(t.input), len(end)-1)
+		for left > 0 && !bytes.HasSuffix(t.input, end[:left]) {
+			left--
+		}
+		n = len(t.input) - left
+		t.appendPaste(t.input[:n])
+		t.input = t.input[n:]
+		return Event{}
+	}
+	t.appendPaste(t.input[:n])
+	t.input = t.input[n+len(end):]
+	text := strings.ToValidUTF8(string(t.paste), "")
+	t.paste = nil
+	t.pasting = false
+	return Event{Kind: EventPaste, Text: text}
+}
+
+func (t *Term) appendPaste(b []byte) {
+	const maxPaste = 64 << 10
+	remaining := min(len(b), maxPaste-len(t.paste))
+	t.paste = append(t.paste, b[:remaining]...)
+}
+
+func (t *Term) setCellSize(s string) bool {
+	h, w, ok := strings.Cut(s, ";")
+	if !ok {
+		return false
+	}
+	height, hErr := strconv.Atoi(h)
+	width, wErr := strconv.Atoi(w)
+	if hErr != nil || wErr != nil || height <= 0 || width <= 0 {
+		return false
+	}
+	t.cellWidth, t.cellHeight = width, height
+	return true
+}
+
+// decode consumes one key or terminal reply. Zero bytes means more input is
+// needed, and a zero event with a positive count means the input was ignored.
+func decode(b []byte, expired bool) (Event, int) {
+	c := b[0]
+	switch c {
+	case 0x1b:
+		return decodeEscape(b, expired)
+	case '\r', '\n':
+		return key("enter"), 1
+	case 127, '\b':
+		return key("backspace"), 1
+	case '\t':
+		return key("tab"), 1
+	case 0:
+		return Event{}, 1
+	}
+	if c < ' ' {
+		return key("ctrl-" + string(rune('a'+c-1))), 1
+	}
+	if !expired && !utf8.FullRune(b) {
+		return Event{}, 0
+	}
+	r, n := utf8.DecodeRune(b)
+	return key(string(r)), n
+}
+
+func key(name string) Event { return Event{Kind: EventKey, Text: name} }
+
+func decodeEscape(b []byte, expired bool) (Event, int) {
+	if len(b) == 1 {
+		if expired {
+			return key("esc"), 1
+		}
+		return Event{}, 0
+	}
+	switch b[1] {
+	case 0x1b:
+		return key("esc"), 1
+	case '[', 'O':
+		const maxSequence = 128
+		for i := 2; i < min(len(b), maxSequence); i++ {
+			switch c := b[i]; {
+			case c >= 0x40 && c <= 0x7e:
+				return escapeEvent(b[1], string(b[2:i+1])), i + 1
+			case c < 0x20 || c > 0x3f:
+				return Event{}, i
+			}
+		}
+		if expired || len(b) >= maxSequence {
+			return key("esc"), min(len(b), maxSequence)
+		}
+		return Event{}, 0
+	default:
+		// Treat Alt+key as Escape.
+		if !expired && !utf8.FullRune(b[1:]) {
+			return Event{}, 0
+		}
+		_, n := utf8.DecodeRune(b[1:])
+		return key("esc"), n + 1
+	}
+}
+
+func escapeEvent(prefix byte, seq string) Event {
+	switch seq {
+	case "A":
+		return key("up")
+	case "B":
+		return key("down")
+	case "C":
+		return key("right")
+	case "D":
+		return key("left")
+	case "H", "1~", "7~":
+		return key("home")
+	case "F", "4~", "8~":
+		return key("end")
+	}
+	if prefix != '[' {
+		return Event{}
+	}
+	switch seq {
+	case "3~":
+		return key("delete")
+	case "5~":
+		return key("pgup")
+	case "6~":
+		return key("pgdn")
+	case "Z":
+		return key("shift-tab")
+	case "I":
+		return Event{Kind: EventFocusIn}
+	case "O":
+		return Event{Kind: EventFocusOut}
+	case "200~":
+		return Event{Kind: pasteStart}
+	}
+	if p, ok := strings.CutPrefix(seq, "?"); ok && strings.HasSuffix(p, "c") {
+		return Event{Kind: EventDeviceAttributes, Text: strings.TrimSuffix(p, "c")}
+	}
+	if p, ok := strings.CutPrefix(seq, "6;"); ok && strings.HasSuffix(p, "t") {
+		return Event{Kind: EventCellSize, Text: strings.TrimSuffix(p, "t")}
+	}
+	return Event{}
+}

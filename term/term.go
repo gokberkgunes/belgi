@@ -1,0 +1,162 @@
+// Package term provides raw terminal input and styled terminal rendering.
+package term
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"golang.org/x/term"
+)
+
+var errInactive = errors.New("belgi: terminal is inactive")
+
+// Term is a terminal session using standard input and output. Call its
+// methods from a single goroutine. Use Open to start a session.
+type Term struct {
+	in, outFD int
+	out       *bufio.Writer
+	old       *term.State
+	resize    chan os.Signal
+
+	width, height         int
+	cellWidth, cellHeight int
+	prev                  [][]cell
+	prevBG                Color
+
+	input        []byte
+	partialUntil time.Time
+	pasting      bool
+	paste        []byte
+}
+
+// Open enters raw mode, switches to the alternate screen, and enables
+// focus events and bracketed paste. Call Close to restore the terminal.
+func Open() (*Term, error) {
+	t := &Term{
+		in:     int(os.Stdin.Fd()),
+		outFD:  int(os.Stdout.Fd()),
+		out:    bufio.NewWriterSize(os.Stdout, 1<<16),
+		resize: make(chan os.Signal, 1),
+	}
+	if err := t.enter(); err != nil {
+		return nil, err
+	}
+	signal.Notify(t.resize, unix.SIGWINCH)
+	return t, nil
+}
+
+func (t *Term) enter() error {
+	old, err := term.MakeRaw(t.in)
+	if err != nil {
+		return err
+	}
+	t.old = old
+	if err := t.write("\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h"); err != nil {
+		return errors.Join(err, t.leave())
+	}
+	t.refreshSize()
+	t.prev = nil
+	return nil
+}
+
+func (t *Term) write(s string) error {
+	_, err := t.out.WriteString(s)
+	if err != nil {
+		return err
+	}
+	return t.out.Flush()
+}
+
+func (t *Term) leave() error {
+	if t.old == nil {
+		return nil
+	}
+	old := t.old
+	t.old = nil
+	t.input = nil
+	t.pasting = false
+	t.paste = nil
+	t.partialUntil = time.Time{}
+	displayErr := t.write("\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l")
+	return errors.Join(displayErr, term.Restore(t.in, old))
+}
+
+// Close restores the terminal. It may be called more than once.
+func (t *Term) Close() error {
+	signal.Stop(t.resize)
+	return t.leave()
+}
+
+// Suspend restores the terminal while fn runs, then resumes the session.
+// The next draw repaints the entire screen. fn must not use the session.
+func (t *Term) Suspend(fn func() error) (err error) {
+	if t.old == nil {
+		return errInactive
+	}
+	if err := t.leave(); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, t.enter()) }()
+	return fn()
+}
+
+// Size returns the terminal width and height in cells. It updates when Next
+// returns EventResize and when a suspended session resumes.
+func (t *Term) Size() (width, height int) { return t.width, t.height }
+
+// CellSize returns the width and height of a cell in pixels, or zeroes when
+// unknown. A terminal can supply the size in response to Probe.
+func (t *Term) CellSize() (width, height int) { return t.cellWidth, t.cellHeight }
+
+func (t *Term) refreshSize() {
+	t.width, t.height = 80, 24
+	for _, fd := range []int{t.outFD, t.in} {
+		s, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+		if err != nil || s.Col == 0 || s.Row == 0 {
+			continue
+		}
+		t.width, t.height = int(s.Col), int(s.Row)
+		if s.Xpixel >= s.Col && s.Ypixel >= s.Row {
+			t.cellWidth = int(s.Xpixel / s.Col)
+			t.cellHeight = int(s.Ypixel / s.Row)
+		}
+		return
+	}
+}
+
+// Probe asks the terminal for its device attributes and cell dimensions.
+// Supported terminals reply through Next with EventDeviceAttributes and
+// EventCellSize.
+func (t *Term) Probe() error {
+	if t.old == nil {
+		return errInactive
+	}
+	return t.write("\x1b[c\x1b[16t")
+}
+
+// DrawSixel writes an encoded sixel sequence at a zero-based row and column.
+// The caller supplies the encoded sequence including its escape delimiters.
+func (t *Term) DrawSixel(row, col int, data string) error {
+	if t.old == nil {
+		return errInactive
+	}
+	if row < 0 || row >= t.height || col < 0 || col >= t.width {
+		return fmt.Errorf("belgi: image origin (%d, %d) outside terminal", row, col)
+	}
+	return t.write(fmt.Sprintf("\x1b[%d;%dH%s", row+1, col+1, data))
+}
+
+// Invalidate marks an area for repaint on the next Draw, for example to
+// erase a sixel image. Coordinates are zero-based.
+func (t *Term) Invalidate(row, col, height, width int) {
+	for y := max(row, 0); y < min(row+height, len(t.prev)); y++ {
+		for x := max(col, 0); x < min(col+width, len(t.prev[y])); x++ {
+			t.prev[y][x].s = "\x00"
+		}
+	}
+}

@@ -1,0 +1,219 @@
+package term
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// Color is the default color (0), a 256-color index (Idx) or 24-bit (RGB).
+type Color uint32
+
+const (
+	isIdx Color = 1 << 24
+	isRGB Color = 1 << 25
+)
+
+// Idx is a color from the terminal's table. 0-15 follow its theme.
+func Idx(i int) Color { return isIdx | Color(i&0xff) }
+
+// RGB is a 24-bit color.
+func RGB(r, g, b uint8) Color { return isRGB | Color(r)<<16 | Color(g)<<8 | Color(b) }
+
+// Hex reads "#rrggbb". Bad input gives the default color.
+func Hex(s string) Color {
+	if len(s) != 7 || s[0] != '#' {
+		return 0
+	}
+	n, err := strconv.ParseUint(s[1:], 16, 24)
+	if err != nil {
+		return 0
+	}
+	return isRGB | Color(n)
+}
+
+// Parts returns the red, green and blue of a 24-bit color.
+func (c Color) Parts() (r, g, b uint8, ok bool) {
+	if c&isRGB == 0 {
+		return 0, 0, 0, false
+	}
+	return uint8(c >> 16), uint8(c >> 8), uint8(c), true
+}
+
+// Style of a piece of text. The zero Style is plain text.
+type Style struct {
+	FG, BG            Color
+	Bold, Dim, Italic bool
+}
+
+// Plain is the default style.
+var Plain = Style{}
+
+// Seg is text with one style.
+type Seg struct {
+	Text string
+	St   Style
+}
+
+// Line is one screen row.
+type Line []Seg
+
+// Text makes a single-segment line.
+func Text(s string, st Style) Line { return Line{{s, st}} }
+
+// cell is one screen cell. s is "" for the right half of a wide char.
+type cell struct {
+	s  string
+	st Style
+}
+
+// sgr is the escape sequence for a style. bg fills in a default background.
+func sgr(st Style, bg Color) string {
+	var b strings.Builder
+	b.WriteString("\x1b[0")
+	if st.Bold {
+		b.WriteString(";1")
+	}
+	if st.Dim {
+		b.WriteString(";2")
+	}
+	if st.Italic {
+		b.WriteString(";3")
+	}
+	color(&b, st.FG, 30)
+	if st.BG != 0 {
+		bg = st.BG
+	}
+	color(&b, bg, 40)
+	b.WriteByte('m')
+	return b.String()
+}
+
+// color writes one color; base is 30 (text) or 40 (background).
+func color(b *strings.Builder, c Color, base int) {
+	switch {
+	case c&isRGB != 0:
+		r, g, bl, _ := c.Parts()
+		fmt.Fprintf(b, ";%d;2;%d;%d;%d", base+8, r, g, bl)
+	case c&isIdx != 0:
+		i := int(c & 0xff)
+		switch {
+		case i < 8:
+			fmt.Fprintf(b, ";%d", base+i)
+		case i < 16:
+			fmt.Fprintf(b, ";%d", base+60+i-8)
+		default:
+			fmt.Fprintf(b, ";%d;5;%d", base+8, i)
+		}
+	}
+}
+
+// Clean makes text safe to print: tabs become spaces, control chars become '?'.
+func Clean(s string) string {
+	if !strings.ContainsFunc(s, func(r rune) bool { return r < 32 || r == 127 || r == utf8.RuneError }) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\t':
+			b.WriteString("    ")
+		case r < 32 || r == 127 || r == utf8.RuneError:
+			b.WriteByte('?')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// Draw paints lines against bg, writing only the cells that changed.
+// The returned flag reports a full repaint, which also clears any image.
+func (t *Term) Draw(lines []Line, bg Color) (full bool, err error) {
+	if t.old == nil {
+		return false, errInactive
+	}
+	return t.draw(lines, bg)
+}
+
+func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
+	cur := make([][]cell, t.height)
+	for y := range cur {
+		row := make([]cell, t.width)
+		x := 0
+		if y < len(lines) {
+		segs:
+			for _, s := range lines[y] {
+				for _, r := range Clean(s.Text) {
+					w := RuneWidth(r)
+					if w == 0 { // combining mark: rides on the cell before
+						if x > 0 {
+							i := x - 1
+							if row[i].s == "" && i > 0 {
+								i--
+							}
+							row[i].s += string(r)
+						}
+						continue
+					}
+					if x+w > t.width {
+						break segs
+					}
+					row[x] = cell{string(r), s.St}
+					if w == 2 {
+						row[x+1] = cell{"", s.St}
+					}
+					x += w
+				}
+			}
+		}
+		for ; x < t.width; x++ {
+			row[x] = cell{" ", Plain}
+		}
+		cur[y] = row
+	}
+
+	o := t.out
+	full = t.prev == nil || t.prevBG != bg
+	if full {
+		o.WriteString("\x1b[0m\x1b[2J")
+	}
+	var last Style
+	var styled bool
+	for y, row := range cur {
+		cx := -1 // where the terminal's cursor is on this row, -1 unknown
+		for x := 0; x < t.width; {
+			c := row[x]
+			if c.s == "" { // right half of a wide char drawn before
+				x++
+				continue
+			}
+			w := 1
+			if x+1 < t.width && row[x+1].s == "" {
+				w = 2
+			}
+			if full || c != t.prev[y][x] || (w == 2 && row[x+1] != t.prev[y][x+1]) {
+				if cx != x {
+					fmt.Fprintf(o, "\x1b[%d;%dH", y+1, x+1)
+				}
+				if !styled || c.st != last {
+					o.WriteString(sgr(c.st, bg))
+					styled, last = true, c.st
+				}
+				o.WriteString(c.s)
+				cx = x + w
+			}
+			x += w
+		}
+	}
+	if styled {
+		o.WriteString("\x1b[0m")
+	}
+	if err := o.Flush(); err != nil {
+		t.prev = nil
+		return false, err
+	}
+	t.prev, t.prevBG = cur, bg
+	return full, nil
+}

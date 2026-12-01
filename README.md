@@ -1,0 +1,62 @@
+# belgi
+
+A Go library for building terminal interfaces with lf-style navigation. It
+targets Linux terminals.
+
+- `github.com/gokberkgunes/belgi/term` handles raw mode, keys, bracketed paste, focus, resize,
+  terminal handoff, and incremental drawing of styled text. It also exposes
+  terminal capability queries and a way to place encoded sixel images.
+- `github.com/gokberkgunes/belgi` provides styled line layout, one- and two-pane
+  frames, and a scrolling list cursor. Applications choose their own layouts,
+  bindings, and event loops.
+
+## Minimal program
+
+```go
+package main
+
+import (
+	"log"
+
+	"github.com/gokberkgunes/belgi"
+	"github.com/gokberkgunes/belgi/term"
+)
+
+func run() error {
+	screen, err := term.Open()
+	if err != nil {
+		return err
+	}
+	defer screen.Close()
+
+	for {
+		width, height := screen.Size()
+		title := term.Text("belgi", term.Style{Bold: true})
+		body := []term.Line{term.Text("Press q to quit.", term.Plain)}
+		if _, err := screen.Draw(belgi.Frame(width, height, 0, title, body, nil, term.Plain), 0); err != nil {
+			return err
+		}
+		event, err := screen.Next(0)
+		if err != nil {
+			return err
+		}
+		if event.Kind == term.EventKey && (event.Text == "q" || event.Text == "ctrl-c") {
+			return nil
+		}
+	}
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+For a list, use `Cursor.Move` to handle navigation and `Cursor.Visible` to get
+the interval to render. For an external editor, run it through
+`screen.Suspend(cmd.Run)` with the command's standard streams connected to
+the terminal.
+
+The terminal renderer and width tables are based on the code shared by yurt
+and raf. Run `go test ./...` to check the library.

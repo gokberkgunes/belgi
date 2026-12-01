@@ -93,10 +93,7 @@ func (t *Term) leave() error {
 	}
 	old := t.old
 	t.old = nil
-	t.input = nil
-	t.pasting = false
-	t.paste = nil
-	t.partialUntil = time.Time{}
+	t.resetInput()
 	restoreErr := term.Restore(t.in, old)
 	// A canceled or blocked frame must not delay restoring the TTY.
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)

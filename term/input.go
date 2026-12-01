@@ -132,6 +132,45 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 	}
 }
 
+// DiscardInput clears partial input and drops terminal input until 100 ms
+// pass without any new bytes. Use it after terminal output has stalled.
+func (t *Term) DiscardInput() error {
+	if t.old == nil {
+		return errInactive
+	}
+	t.resetInput()
+	fds := []unix.PollFd{{Fd: int32(t.in), Events: unix.POLLIN}}
+	for {
+		if err := t.ctx.Err(); err != nil {
+			return err
+		}
+		if err := unix.IoctlSetInt(t.in, unix.TCFLSH, unix.TCIFLUSH); err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			return err
+		}
+		n, err := unix.Poll(fds, 100)
+		switch {
+		case err == unix.EINTR:
+			continue
+		case err != nil:
+			return err
+		case n == 0:
+			return t.ctx.Err()
+		case fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0:
+			return io.EOF
+		}
+	}
+}
+
+func (t *Term) resetInput() {
+	t.input = nil
+	t.pasting = false
+	t.paste = nil
+	t.partialUntil = time.Time{}
+}
+
 func (t *Term) readPaste() Event {
 	end := []byte("\x1b[201~")
 	n := bytes.Index(t.input, end)

@@ -43,8 +43,8 @@ func (c Color) Parts() (r, g, b uint8, ok bool) {
 
 // Style of a piece of text. The zero Style is plain text.
 type Style struct {
-	FG, BG            Color
-	Bold, Dim, Italic bool
+	FG, BG                       Color
+	Bold, Dim, Italic, Underline bool
 }
 
 // Plain is the default style.
@@ -80,6 +80,9 @@ func sgr(st Style, bg Color) string {
 	}
 	if st.Italic {
 		b.WriteString(";3")
+	}
+	if st.Underline {
+		b.WriteString(";4")
 	}
 	color(&b, st.FG, 30)
 	if st.BG != 0 {
@@ -129,7 +132,10 @@ func Clean(s string) string {
 }
 
 // Draw paints lines against bg, writing only the cells that changed.
-// The returned flag reports a full repaint, which also clears any image.
+// Lines may be larger than the terminal: Draw drops text past the right
+// edge, including a wide character that would straddle it, and lines past
+// the bottom. The returned flag reports a full repaint, which also clears
+// any image.
 func (t *Term) Draw(lines []Line, bg Color) (full bool, err error) {
 	if t.old == nil {
 		return false, errInactive

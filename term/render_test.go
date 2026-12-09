@@ -67,6 +67,7 @@ func TestSGR(t *testing.T) {
 		{Style{FG: Idx(9)}, "\x1b[0;91m"},
 		{Style{BG: Idx(238)}, "\x1b[0;48;5;238m"},
 		{Style{FG: RGB(1, 2, 3)}, "\x1b[0;38;2;1;2;3m"},
+		{Style{FG: Idx(5), Bold: true, Underline: true}, "\x1b[0;1;4;35m"},
 	} {
 		if got := sgr(c.st, 0); got != c.want {
 			t.Errorf("sgr(%+v) = %q, want %q", c.st, got, c.want)
@@ -101,6 +102,26 @@ func TestDrawDiff(t *testing.T) {
 	wide := draw(t, tm, []Line{Text("日本", Plain), Text("wOrld", Plain)})
 	if !strings.Contains(wide, "日本") {
 		t.Errorf("wide chars: %q", wide)
+	}
+}
+
+func TestDrawCropsToTheTerminal(t *testing.T) {
+	tm := &Term{width: 4, height: 2}
+	out := draw(t, tm, []Line{
+		Text("ab日本", Plain),   // 本 starts past the right edge.
+		Text("abc日xy", Plain), // 日 would straddle the right edge.
+		Text("below", Plain),
+	})
+	if strings.Contains(out, "本") || strings.Count(out, "日") != 1 || strings.Contains(out, "x") || strings.Contains(out, "below") {
+		t.Fatalf("text outside the terminal was written: %q", out)
+	}
+	want := [][]string{{"a", "b", "日", ""}, {"a", "b", "c", " "}}
+	for y, row := range tm.prev {
+		for x, c := range row {
+			if c.s != want[y][x] {
+				t.Fatalf("cell %d,%d = %q, want %q", y, x, c.s, want[y][x])
+			}
+		}
 	}
 }
 

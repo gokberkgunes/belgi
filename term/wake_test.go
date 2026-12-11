@@ -1,6 +1,7 @@
 package term
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -72,4 +73,27 @@ func TestWakeAfterCloseIsHarmless(t *testing.T) {
 	}
 	tm.Wake()
 	(&Term{}).Wake()
+}
+
+func TestResizeAndWakeBothArrive(t *testing.T) {
+	tm, _ := session(t)
+	signals := make(chan os.Signal, 1)
+	go forward(signals, tm.waker, wakeResize)
+	defer close(signals)
+	signals <- unix.SIGWINCH
+	tm.Wake()
+	got := map[EventKind]bool{}
+	for range 2 {
+		ev, err := tm.Next(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got[ev.Kind] = true
+	}
+	if !got[EventResize] || !got[EventWake] {
+		t.Fatalf("want a resize and a wake, got %v", got)
+	}
+	if ev, _ := tm.Next(30 * time.Millisecond); ev.Kind != EventTimeout {
+		t.Fatalf("nothing else should be pending: %+v", ev)
+	}
 }

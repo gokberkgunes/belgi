@@ -40,9 +40,6 @@ const (
 	// Wait briefly for an escape sequence or UTF-8 character split across
 	// reads before interpreting standalone Escape or incomplete input.
 	inputDelay = 35 * time.Millisecond
-	// SIGWINCH is delivered via a Go channel. Bound each poll so a signal
-	// delivered to another thread still causes a prompt resize event.
-	resizePoll = 50 * time.Millisecond
 )
 
 // Next waits for input. A positive wait limits how long it blocks, after
@@ -64,16 +61,19 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 	}
 	var buf [256]byte
 	for {
-		select {
-		case <-t.resize:
-			t.refreshSize()
-			t.prev = nil
-			return Event{Kind: EventResize}, nil
-		default:
+		if t.waker != nil {
+			if t.waker.take(wakeResize) {
+				t.refreshSize()
+				t.prev = nil
+				return Event{Kind: EventResize}, nil
+			}
+			if t.waker.take(wakeCall) {
+				return Event{Kind: EventWake}, nil
+			}
 		}
 
 		now := time.Now()
-		pause := resizePoll
+		pause := time.Duration(-1) // no limit
 		for len(t.input) > 0 {
 			if t.pasting {
 				if event := t.readPaste(); event.Kind != 0 {
@@ -87,7 +87,7 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 				if t.partialUntil.IsZero() {
 					t.partialUntil = now.Add(inputDelay)
 				}
-				pause = min(pause, t.partialUntil.Sub(now))
+				pause = t.partialUntil.Sub(now)
 				break
 			}
 			t.input = t.input[used:]
@@ -112,9 +112,14 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 			if remaining <= 0 {
 				return Event{Kind: EventTimeout}, nil
 			}
-			pause = min(pause, remaining)
+			if pause < 0 || remaining < pause {
+				pause = remaining
+			}
 		}
-		ms := int((pause + time.Millisecond - 1) / time.Millisecond)
+		ms := -1
+		if pause >= 0 {
+			ms = int((pause + time.Millisecond - 1) / time.Millisecond)
+		}
 		n, err := unix.Poll(fds, ms)
 		if err == unix.EINTR || n == 0 && err == nil {
 			continue
@@ -122,8 +127,8 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 		if err != nil {
 			return Event{}, err
 		}
-		if len(fds) > 1 && fds[1].Revents&unix.POLLIN != 0 && t.waker.drain() {
-			return Event{Kind: EventWake}, nil
+		if len(fds) > 1 && fds[1].Revents&unix.POLLIN != 0 {
+			t.waker.drain() // the loop's start reports why
 		}
 		if fds[0].Revents == 0 {
 			continue

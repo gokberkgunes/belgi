@@ -68,6 +68,7 @@ func OpenContext(ctx context.Context) (*Term, error) {
 		return nil, errors.Join(err, t.closeOutput(), w.close())
 	}
 	signal.Notify(t.resize, unix.SIGWINCH)
+	go forward(t.resize, w, wakeResize)
 	return t, nil
 }
 
@@ -114,7 +115,11 @@ func (t *Term) leave() error {
 
 // Close restores the terminal. It may be called more than once.
 func (t *Term) Close() error {
-	signal.Stop(t.resize)
+	if t.resize != nil {
+		signal.Stop(t.resize)
+		close(t.resize) // ends forward; Stop means no more sends
+		t.resize = nil
+	}
 	err := errors.Join(t.leave(), t.closeOutput())
 	if t.waker != nil {
 		err = errors.Join(err, t.waker.close())
@@ -128,6 +133,13 @@ func (t *Term) closeOutput() error {
 	}
 	t.ownsOut = false
 	return unix.Close(t.outFD)
+}
+
+// forward turns signals into wakes until signals is closed.
+func forward(signals <-chan os.Signal, w *waker, why uint32) {
+	for range signals {
+		w.wake(why)
+	}
 }
 
 func closeOwned(fd int, owned bool) error {

@@ -2,15 +2,23 @@ package term
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
 
-// waker lets other goroutines interrupt Next through an eventfd.
+// waker lets other goroutines interrupt Next through an eventfd. Each
+// reason has a bit in pending, so one reason cannot hide another.
 type waker struct {
-	mu sync.RWMutex
-	fd int // -1 after close
+	mu      sync.RWMutex
+	fd      int // -1 after close
+	pending atomic.Uint32
 }
+
+const (
+	wakeCall   uint32 = 1 << iota // Wake was called
+	wakeResize                    // SIGWINCH arrived
+)
 
 func newWaker() (*waker, error) {
 	fd, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
@@ -20,7 +28,11 @@ func newWaker() (*waker, error) {
 	return &waker{fd: fd}, nil
 }
 
-func (w *waker) wake() {
+// wake records why and then signals the eventfd. Next takes the reasons
+// before it drains the eventfd, so a reason set after that is caught by
+// the next poll.
+func (w *waker) wake(why uint32) {
+	w.pending.Or(why)
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.fd < 0 {
@@ -31,11 +43,13 @@ func (w *waker) wake() {
 	_, _ = unix.Write(w.fd, one[:])
 }
 
-// drain clears pending wakes and reports whether there were any.
-func (w *waker) drain() bool {
+// take clears and reports whether why was pending.
+func (w *waker) take(why uint32) bool { return w.pending.And(^why)&why != 0 }
+
+// drain resets the eventfd so the next poll blocks.
+func (w *waker) drain() {
 	var buf [8]byte
-	n, err := unix.Read(w.fd, buf[:])
-	return err == nil && n == len(buf)
+	_, _ = unix.Read(w.fd, buf[:])
 }
 
 func (w *waker) close() error {
@@ -55,6 +69,6 @@ func (w *waker) close() error {
 // Wakes that arrive before Next reads them collapse into one event.
 func (t *Term) Wake() {
 	if t.waker != nil {
-		t.waker.wake()
+		t.waker.wake(wakeCall)
 	}
 }

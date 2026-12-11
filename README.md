@@ -68,5 +68,9 @@ When a background task finishes, call `screen.Wake()` from its goroutine:
 that is safe to call from another goroutine. For text, `Clip` fits a line
 and marks a cut with "…", and `Wrap` breaks a string into lines at spaces.
 
+For text input, feed keys and pastes to a `belgi.Editor`. `Line` returns
+the visible text and the cursor's column; pass that position to
+`screen.ShowCursor` so the terminal draws its own cursor there.
+
 The terminal renderer and width tables are based on the code shared by yurt
 and raf. Run `go test ./...` to check the library.

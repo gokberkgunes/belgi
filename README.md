@@ -58,5 +58,10 @@ the interval to render. For an external editor, run it through
 `screen.Suspend(cmd.Run)` with the command's standard streams connected to
 the terminal.
 
+When a background task finishes, call `screen.Wake()` from its goroutine:
+`Next` returns `EventWake`, and the loop redraws. `Wake` is the only method
+that is safe to call from another goroutine. For text, `Clip` fits a line
+and marks a cut with "…", and `Wrap` breaks a string into lines at spaces.
+
 The terminal renderer and width tables are based on the code shared by yurt
 and raf. Run `go test ./...` to check the library.

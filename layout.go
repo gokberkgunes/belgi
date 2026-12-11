@@ -3,6 +3,7 @@ package belgi
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gokberkgunes/belgi/term"
 )
@@ -41,6 +42,69 @@ func Fit(line term.Line, width int) term.Line {
 	}
 	if remaining > 0 {
 		out = append(out, term.Seg{Text: strings.Repeat(" ", remaining)})
+	}
+	return out
+}
+
+// Clip fits line to width cells like Fit, but ends a cut line with "…" in
+// the style of the text it replaces.
+func Clip(line term.Line, width int) term.Line {
+	if width <= 0 || Width(line) <= width {
+		return Fit(line, width)
+	}
+	var out term.Line
+	remaining := width - 1
+	for _, seg := range line {
+		seg.Text = term.Clean(seg.Text)
+		if w := term.Width(seg.Text); w <= remaining {
+			out = append(out, seg)
+			remaining -= w
+			continue
+		}
+		seg.Text = term.Cut(seg.Text, remaining)
+		remaining -= term.Width(seg.Text)
+		// A wide rune that did not fit leaves a cell before the ellipsis.
+		seg.Text += strings.Repeat(" ", remaining) + "…"
+		return append(out, seg)
+	}
+	return out // not reached: the line is wider than width
+}
+
+// Wrap breaks text into lines of at most width cells, at spaces where it
+// can. Runs of spaces collapse, and a word longer than a line is split.
+func Wrap(text string, width int) []string {
+	if width < 1 {
+		return nil
+	}
+	var out []string
+	line := ""
+	for _, word := range strings.Fields(term.Clean(text)) {
+		for term.Width(word) > width {
+			if line != "" {
+				out = append(out, line)
+				line = ""
+			}
+			cut := term.Cut(word, width)
+			if cut == "" { // a wide rune on a one-cell line
+				_, n := utf8.DecodeRuneInString(word)
+				cut = word[:n]
+			}
+			out = append(out, cut)
+			word = word[len(cut):]
+		}
+		switch {
+		case word == "":
+		case line == "":
+			line = word
+		case term.Width(line)+1+term.Width(word) <= width:
+			line += " " + word
+		default:
+			out = append(out, line)
+			line = word
+		}
+	}
+	if line != "" {
+		out = append(out, line)
 	}
 	return out
 }

@@ -1,6 +1,7 @@
 package belgi
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -41,5 +42,56 @@ func TestCursorClampsAfterListShrinks(t *testing.T) {
 	}
 	if start, end := c.Visible(0, 3); start != 0 || end != 0 || c != (Cursor{}) {
 		t.Fatalf("empty list range is [%d, %d) with cursor %+v", start, end, c)
+	}
+}
+
+func TestClip(t *testing.T) {
+	bold := term.Style{Bold: true}
+	for _, c := range []struct {
+		line  term.Line
+		width int
+		want  string
+	}{
+		{term.Text("abc", term.Plain), 5, "abc  "},
+		{term.Text("abcdef", term.Plain), 4, "abc…"},
+		{term.Text("ab日", term.Plain), 3, "ab…"},
+		{term.Text("a日b", term.Plain), 3, "a …"},
+		{term.Line{{Text: "ab"}, {Text: "cdef", St: bold}}, 4, "abc…"},
+		{term.Text("abc", term.Plain), 1, "…"},
+		{term.Text("abc", term.Plain), 0, ""},
+	} {
+		got := Clip(c.line, c.width)
+		var text strings.Builder
+		for _, s := range got {
+			text.WriteString(s.Text)
+		}
+		if text.String() != c.want || Width(got) != max(c.width, 0) {
+			t.Errorf("Clip(%v, %d) = %q, want %q", c.line, c.width, text.String(), c.want)
+		}
+	}
+	got := Clip(term.Line{{Text: "ab"}, {Text: "cdef", St: bold}}, 4)
+	if last := got[len(got)-1]; !strings.HasSuffix(last.Text, "…") || last.St != bold {
+		t.Errorf("the ellipsis should take the cut text's style: %v", got)
+	}
+}
+
+func TestWrap(t *testing.T) {
+	for _, c := range []struct {
+		text  string
+		width int
+		want  []string
+	}{
+		{"the quick brown fox", 10, []string{"the quick", "brown fox"}},
+		{"a  b\tc", 10, []string{"a b c"}},
+		{"abcdefgh ij", 3, []string{"abc", "def", "gh", "ij"}},
+		{"日本語", 1, []string{"日", "本", "語"}},
+		{"日本語", 4, []string{"日本", "語"}},
+		{"a\x85b", 5, []string{"a?b"}},
+		{"", 5, nil},
+		{"abc", 0, nil},
+	} {
+		if got := Wrap(c.text, c.width); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("Wrap(%q, %d) = %q, want %q", c.text, c.width, got, c.want)
+		}
 	}
 }

@@ -17,7 +17,7 @@ import (
 var errInactive = errors.New("belgi: terminal is inactive")
 
 // Term is a terminal session using standard input and output. Call its
-// methods from a single goroutine. Use Open to start a session.
+// methods from a single goroutine, except Wake. Use Open to start a session.
 type Term struct {
 	in, outFD int
 	ownsOut   bool
@@ -25,6 +25,7 @@ type Term struct {
 	out       *bufio.Writer
 	old       *term.State
 	resize    chan os.Signal
+	waker     *waker
 
 	width, height         int
 	cellWidth, cellHeight int
@@ -50,6 +51,10 @@ func OpenContext(ctx context.Context) (*Term, error) {
 	if err != nil {
 		return nil, err
 	}
+	w, err := newWaker()
+	if err != nil {
+		return nil, errors.Join(err, closeOwned(fd, owned))
+	}
 	t := &Term{
 		in:      int(os.Stdin.Fd()),
 		outFD:   fd,
@@ -57,9 +62,10 @@ func OpenContext(ctx context.Context) (*Term, error) {
 		ctx:     ctx,
 		out:     bufio.NewWriterSize(outputWriter{ctx: ctx, fd: fd}, 1<<16),
 		resize:  make(chan os.Signal, 1),
+		waker:   w,
 	}
 	if err := t.enter(); err != nil {
-		return nil, errors.Join(err, t.closeOutput())
+		return nil, errors.Join(err, t.closeOutput(), w.close())
 	}
 	signal.Notify(t.resize, unix.SIGWINCH)
 	return t, nil
@@ -109,7 +115,11 @@ func (t *Term) leave() error {
 // Close restores the terminal. It may be called more than once.
 func (t *Term) Close() error {
 	signal.Stop(t.resize)
-	return errors.Join(t.leave(), t.closeOutput())
+	err := errors.Join(t.leave(), t.closeOutput())
+	if t.waker != nil {
+		err = errors.Join(err, t.waker.close())
+	}
+	return err
 }
 
 func (t *Term) closeOutput() error {
@@ -118,6 +128,13 @@ func (t *Term) closeOutput() error {
 	}
 	t.ownsOut = false
 	return unix.Close(t.outFD)
+}
+
+func closeOwned(fd int, owned bool) error {
+	if !owned {
+		return nil
+	}
+	return unix.Close(fd)
 }
 
 // Suspend restores the terminal while fn runs, then resumes the session.

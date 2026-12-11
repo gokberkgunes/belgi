@@ -23,12 +23,14 @@ const (
 	EventDeviceAttributes
 	EventCellSize
 	EventPaste
+	EventWake
 	pasteStart
 )
 
 // Event carries one terminal input event. Text holds the key for EventKey
 // and the semicolon-delimited parameters for EventDeviceAttributes.
 // EventPaste carries up to 64 KiB of UTF-8 clipboard text in Text.
+// EventWake follows a call to Wake.
 type Event struct {
 	Kind EventKind
 	Text string
@@ -44,7 +46,8 @@ const (
 )
 
 // Next waits for input. A positive wait limits how long it blocks, after
-// which it returns EventTimeout. A nonpositive wait has no deadline.
+// which it returns EventTimeout. A nonpositive wait has no deadline. A
+// call to Wake from another goroutine makes it return EventWake.
 // Printable keys are returned as runes in Text. Special keys use names
 // such as "enter", "esc", "down", "pgdn", "shift-tab", and "ctrl-c".
 func (t *Term) Next(wait time.Duration) (Event, error) {
@@ -56,6 +59,9 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 		deadline = time.Now().Add(wait)
 	}
 	fds := []unix.PollFd{{Fd: int32(t.in), Events: unix.POLLIN}}
+	if t.waker != nil {
+		fds = append(fds, unix.PollFd{Fd: int32(t.waker.fd), Events: unix.POLLIN})
+	}
 	var buf [256]byte
 	for {
 		select {
@@ -115,6 +121,12 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 		}
 		if err != nil {
 			return Event{}, err
+		}
+		if len(fds) > 1 && fds[1].Revents&unix.POLLIN != 0 && t.waker.drain() {
+			return Event{Kind: EventWake}, nil
+		}
+		if fds[0].Revents == 0 {
+			continue
 		}
 		if fds[0].Revents&unix.POLLIN == 0 {
 			return Event{}, io.EOF

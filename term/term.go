@@ -42,6 +42,12 @@ type Term struct {
 	prev                  [][]cell
 	prevBG                Color
 
+	// The cursor Draw should show, and the cursor on the screen.
+	cursorWanted         bool
+	cursorRow, cursorCol int
+	cursorShown          bool
+	shownRow, shownCol   int
+
 	input        []byte
 	partialUntil time.Time
 	pasting      bool
@@ -92,6 +98,7 @@ func (t *Term) enter() error {
 	}
 	t.refreshSize()
 	t.prev = nil
+	t.cursorShown = false
 	return nil
 }
 

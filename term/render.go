@@ -190,8 +190,9 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 
 	o := t.out
 	full = t.prev == nil || t.prevBG != bg
+	wrote := full
 	if full {
-		o.WriteString("\x1b[0m\x1b[2J")
+		o.WriteString(t.hideCursor() + "\x1b[0m\x1b[2J")
 	}
 	var last Style
 	var styled bool
@@ -208,6 +209,10 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 				w = 2
 			}
 			if full || c != t.prev[y][x] || (w == 2 && row[x+1] != t.prev[y][x+1]) {
+				if !wrote {
+					o.WriteString(t.hideCursor())
+					wrote = true
+				}
 				if cx != x {
 					fmt.Fprintf(o, "\x1b[%d;%dH", y+1, x+1)
 				}
@@ -224,8 +229,10 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 	if styled {
 		o.WriteString("\x1b[0m")
 	}
+	t.placeCursor(wrote)
 	if err := o.Flush(); err != nil {
 		t.prev = nil
+		t.cursorShown = true // unknown: hide it before the next write
 		return false, err
 	}
 	t.prev, t.prevBG = cur, bg

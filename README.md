@@ -58,6 +58,11 @@ the interval to render. For an external editor, run it through
 `screen.Suspend(cmd.Run)` with the command's standard streams connected to
 the terminal.
 
+Bind "ctrl-z" to `screen.Stop()` to return to the shell; a SIGTSTP from
+outside arrives as the same key. SIGTERM, SIGHUP, SIGINT and SIGQUIT make
+`Next` return `EventQuit`, so the program can save and close. A second one
+restores the terminal and exits, in case the program is stuck.
+
 When a background task finishes, call `screen.Wake()` from its goroutine:
 `Next` returns `EventWake`, and the loop redraws. `Wake` is the only method
 that is safe to call from another goroutine. For text, `Clip` fits a line

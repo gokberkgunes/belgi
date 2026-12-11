@@ -18,6 +18,8 @@ type waker struct {
 const (
 	wakeCall   uint32 = 1 << iota // Wake was called
 	wakeResize                    // SIGWINCH arrived
+	wakeStop                      // SIGTSTP arrived
+	wakeQuit                      // a quit signal arrived
 )
 
 func newWaker() (*waker, error) {

@@ -7,7 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -18,14 +19,23 @@ var errInactive = errors.New("belgi: terminal is inactive")
 
 // Term is a terminal session using standard input and output. Call its
 // methods from a single goroutine, except Wake. Use Open to start a session.
+//
+// A session catches SIGTERM, SIGHUP, SIGINT and SIGQUIT. The first makes
+// Next return EventQuit, so the application can save and Close. A second
+// restores the terminal and exits with status 128 plus the signal number.
 type Term struct {
 	in, outFD int
 	ownsOut   bool
 	ctx       context.Context
 	out       *bufio.Writer
 	old       *term.State
-	resize    chan os.Signal
+	orig      *term.State // the terminal before Open, for forceExit
+	signals   chan os.Signal
 	waker     *waker
+	quit      atomic.Int32 // the first quit signal, 0 for none
+
+	closing sync.Mutex // held while closing outFD
+	closed  bool
 
 	width, height         int
 	cellWidth, cellHeight int
@@ -61,14 +71,13 @@ func OpenContext(ctx context.Context) (*Term, error) {
 		ownsOut: owned,
 		ctx:     ctx,
 		out:     bufio.NewWriterSize(outputWriter{ctx: ctx, fd: fd}, 1<<16),
-		resize:  make(chan os.Signal, 1),
 		waker:   w,
 	}
 	if err := t.enter(); err != nil {
 		return nil, errors.Join(err, t.closeOutput(), w.close())
 	}
-	signal.Notify(t.resize, unix.SIGWINCH)
-	go forward(t.resize, w, wakeResize)
+	t.orig = t.old
+	t.watchSignals()
 	return t, nil
 }
 
@@ -105,21 +114,22 @@ func (t *Term) leave() error {
 	// A canceled or blocked frame must not delay restoring the TTY.
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	const reset = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
-	_, displayErr := (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(reset))
+	_, displayErr := (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
 	if t.ctx.Err() != nil && errors.Is(displayErr, context.DeadlineExceeded) {
 		displayErr = nil
 	}
 	return errors.Join(displayErr, restoreErr)
 }
 
+// resetSequence undoes what enter turns on.
+const resetSequence = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
+
 // Close restores the terminal. It may be called more than once.
 func (t *Term) Close() error {
-	if t.resize != nil {
-		signal.Stop(t.resize)
-		close(t.resize) // ends forward; Stop means no more sends
-		t.resize = nil
-	}
+	t.stopSignals()
+	t.closing.Lock()
+	defer t.closing.Unlock()
+	t.closed = true
 	err := errors.Join(t.leave(), t.closeOutput())
 	if t.waker != nil {
 		err = errors.Join(err, t.waker.close())
@@ -133,13 +143,6 @@ func (t *Term) closeOutput() error {
 	}
 	t.ownsOut = false
 	return unix.Close(t.outFD)
-}
-
-// forward turns signals into wakes until signals is closed.
-func forward(signals <-chan os.Signal, w *waker, why uint32) {
-	for range signals {
-		w.wake(why)
-	}
 }
 
 func closeOwned(fd int, owned bool) error {

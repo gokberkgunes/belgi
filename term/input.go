@@ -24,13 +24,16 @@ const (
 	EventCellSize
 	EventPaste
 	EventWake
+	EventQuit
 	pasteStart
 )
 
 // Event carries one terminal input event. Text holds the key for EventKey
 // and the semicolon-delimited parameters for EventDeviceAttributes.
 // EventPaste carries up to 64 KiB of UTF-8 clipboard text in Text.
-// EventWake follows a call to Wake.
+// EventWake follows a call to Wake. EventQuit carries the name of a quit
+// signal, such as "SIGTERM", in Text. A SIGTSTP arrives as the key
+// "ctrl-z", so one binding to Stop handles both.
 type Event struct {
 	Kind EventKind
 	Text string
@@ -62,6 +65,12 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 	var buf [256]byte
 	for {
 		if t.waker != nil {
+			if t.waker.take(wakeQuit) {
+				return Event{Kind: EventQuit, Text: unix.SignalName(unix.Signal(t.quit.Load()))}, nil
+			}
+			if t.waker.take(wakeStop) {
+				return key("ctrl-z"), nil
+			}
 			if t.waker.take(wakeResize) {
 				t.refreshSize()
 				t.prev = nil

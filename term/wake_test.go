@@ -2,6 +2,7 @@ package term
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func TestWakeAfterCloseIsHarmless(t *testing.T) {
 func TestResizeAndWakeBothArrive(t *testing.T) {
 	tm, _ := session(t)
 	signals := make(chan os.Signal, 1)
-	go forward(signals, tm.waker, wakeResize)
+	go tm.watch(signals)
 	defer close(signals)
 	signals <- unix.SIGWINCH
 	tm.Wake()
@@ -95,5 +96,50 @@ func TestResizeAndWakeBothArrive(t *testing.T) {
 	}
 	if ev, _ := tm.Next(30 * time.Millisecond); ev.Kind != EventTimeout {
 		t.Fatalf("nothing else should be pending: %+v", ev)
+	}
+}
+
+func TestQuitSignals(t *testing.T) {
+	tm, _ := session(t)
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[0])
+	defer unix.Close(p[1])
+	tm.outFD, tm.orig = p[1], &term.State{}
+	exited := make(chan int, 1)
+	exit = func(code int) { exited <- code }
+	defer func() { exit = os.Exit }()
+
+	signals := make(chan os.Signal, 1)
+	go tm.watch(signals)
+	defer close(signals)
+
+	signals <- unix.SIGTSTP
+	if ev, _ := tm.Next(time.Second); ev != key("ctrl-z") {
+		t.Fatalf("SIGTSTP gave %+v, want the ctrl-z key", ev)
+	}
+	signals <- unix.SIGTERM
+	if ev, _ := tm.Next(time.Second); ev.Kind != EventQuit || ev.Text != "SIGTERM" {
+		t.Fatalf("SIGTERM gave %+v, want EventQuit", ev)
+	}
+	select {
+	case code := <-exited:
+		t.Fatalf("the first quit signal exited with %d", code)
+	case <-time.After(30 * time.Millisecond):
+	}
+	signals <- unix.SIGHUP
+	select {
+	case code := <-exited:
+		if code != 128+int(unix.SIGHUP) {
+			t.Errorf("exit status %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("a second quit signal should exit")
+	}
+	var buf [64]byte
+	if n, _ := unix.Read(p[0], buf[:]); !strings.Contains(string(buf[:n]), "\x1b[?1049l") {
+		t.Errorf("forced exit should leave the alternate screen: %q", buf[:n])
 	}
 }

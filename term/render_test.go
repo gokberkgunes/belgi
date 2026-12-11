@@ -134,3 +134,20 @@ func TestEmojiPresentationOccupiesTwoCells(t *testing.T) {
 		t.Fatalf("emoji moved the closing border: %+v", row)
 	}
 }
+
+func TestCleanReplacesControlCharacters(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain":      "plain",
+		"a\tb":       "a    b",
+		"a\x1b[2Jb":  "a?[2Jb",
+		"a\u009b2Jb": "a?2Jb", // C1 CSI
+		"a\u0085b":   "a?b",
+		"a\x7fb":     "a?b",
+		"a\xffb":     "a?b",
+		" çağ":       " çağ",
+	} {
+		if got := Clean(in); got != want {
+			t.Errorf("Clean(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

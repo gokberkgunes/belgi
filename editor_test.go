@@ -164,3 +164,62 @@ func TestEditorPasteReportsChanges(t *testing.T) {
 		}
 	}
 }
+
+// H3: a mark pasted alone, then a base typed before it, put the cursor
+// inside the new glyph, and Line sliced text[2:1].
+func TestEditorLeadingMarkNoPanic(t *testing.T) {
+	var e Editor
+	e.Paste("́")
+	e.Key("home")
+	e.Key("a")
+	line, col := e.Line(1)
+	if Width(line) != 1 || col != 0 {
+		t.Fatalf("Line(1) = %q, %d", text(line), col)
+	}
+}
+
+// fuzzPieces are what FuzzEditor types, pastes and resizes with:
+// leading and repeated marks, a variation selector, zero-width space,
+// wide runes and the editing keys.
+var fuzzPieces = []string{
+	"a", "Z", " ", "日", "́", "́̂", "️", "​", "❤", "é",
+	"left", "right", "home", "end", "backspace", "delete", "ctrl-w", "ctrl-k", "ctrl-u",
+}
+
+// FuzzEditor checks the editor's invariants after every operation: the
+// cursor and scroll are in range and on glyph boundaries, and Line
+// returns exactly width cells with the cursor inside them.
+func FuzzEditor(f *testing.F) {
+	f.Add([]byte{4, 0, 12, 1, 3})              // the H3 case: mark, home, a, Line(1)
+	f.Add([]byte{0, 5, 5, 3, 11, 10, 2, 30})   // wide text, edits, a wide view
+	f.Add([]byte{40, 41, 42, 4, 4, 12, 15, 1}) // a limit, then marks
+	f.Fuzz(func(t *testing.T, ops []byte) {
+		var e Editor
+		width := 5
+		for _, op := range ops {
+			switch {
+			case op >= 40 && op < 48: // set a limit
+				e.Limit = int(op - 40)
+			case op >= 20 && op < 40: // change the view
+				width = int(op - 20)
+			case op >= 128: // paste a few pieces at once
+				e.Paste(fuzzPieces[int(op)%len(fuzzPieces)] + fuzzPieces[int(op/3)%len(fuzzPieces)])
+			default:
+				e.Key(fuzzPieces[int(op)%len(fuzzPieces)])
+			}
+			line, col := e.Line(width)
+			if e.off < 0 || e.off > e.at || e.at > len(e.text) {
+				t.Fatalf("off %d, at %d, len %d", e.off, e.at, len(e.text))
+			}
+			if e.at > 0 && e.at < len(e.text) && term.RuneWidth(e.text[e.at]) == 0 {
+				t.Fatalf("cursor %d inside a glyph of %q", e.at, string(e.text))
+			}
+			if width <= 0 {
+				continue
+			}
+			if Width(line) != width || col < 0 || col >= width && !(width == 1 && col == 0) {
+				t.Fatalf("Line(%d) = %q (%d cells), cursor %d, text %q", width, text(line), Width(line), col, string(e.text))
+			}
+		}
+	})
+}

@@ -118,8 +118,13 @@ func (e *Editor) insert(r []rune) bool {
 		n := min(len(r), max(e.Limit-len(e.text), 0))
 		all, r = n == len(r), r[:n]
 	}
+	if len(r) == 0 {
+		return all
+	}
 	e.text = slices.Insert(e.text, e.at, r...)
-	e.at += len(r)
+	// The cursor goes after the last rune inserted, and past any marks it
+	// joined: a base typed before an accent becomes one glyph with it.
+	e.at = e.glyphEnd(e.at + len(r) - 1)
 	return all
 }
 
@@ -133,12 +138,12 @@ func (e *Editor) glyphStart(i int) int {
 	return i
 }
 
-// glyphEnd is where the glyph starting at i ends.
+// glyphEnd is where the glyph holding text[i] ends.
 func (e *Editor) glyphEnd(i int) int {
 	if i >= len(e.text) {
 		return len(e.text)
 	}
-	i++
+	i = max(i, 0) + 1
 	for i < len(e.text) && term.RuneWidth(e.text[i]) == 0 {
 		i++
 	}
@@ -150,13 +155,22 @@ func (e *Editor) glyphEnd(i int) int {
 // it must to keep the cursor in sight, and keeps one cell for the cursor
 // at the end of the text.
 func (e *Editor) Line(width int) (line term.Line, cursor int) {
+	// Both ends of what is shown must be glyph boundaries, with
+	// 0 <= off <= at <= len(text), before anything is sliced.
+	e.at = min(max(e.at, 0), len(e.text))
+	if e.at > 0 && e.at < len(e.text) && term.RuneWidth(e.text[e.at]) == 0 {
+		e.at = e.glyphEnd(e.at)
+	}
+	e.off = e.glyphStart(min(max(e.off, 0), e.at))
 	if width <= 0 {
 		return nil, 0
 	}
-	e.at = min(max(e.at, 0), len(e.text))
-	e.off = min(e.off, e.at)
 	for e.off < e.at && e.width(e.off, e.at) > width-1 {
-		e.off = e.glyphEnd(e.off)
+		next := e.glyphEnd(e.off)
+		if next > e.at {
+			break
+		}
+		e.off = next
 	}
 	// After a deletion leaves room on the right, scroll back to fill it.
 	for e.off > 0 {

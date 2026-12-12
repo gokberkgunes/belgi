@@ -54,9 +54,9 @@ func main() {
 ```
 
 For a list, use `Cursor.Move` to handle navigation and `Cursor.Visible` to get
-the interval to render. For an external editor, run it through
-`screen.Suspend(cmd.Run)` with the command's standard streams connected to
-the terminal.
+the interval to render. For an external editor, run it with
+`screen.Run(cmd)`, with the command's standard streams connected to the
+terminal (see "Signals and other programs" below).
 
 ## Signals and other programs
 

@@ -290,18 +290,26 @@ func TestRunKeepsKeyboardSignalsFromTheSession(t *testing.T) {
 		t.Fatal("no helper group")
 	}
 	var helperPgrp int
-	fmt.Sscan(sh.skipped, &helperPgrp)
+	if n, _ := fmt.Sscan(sh.skipped, &helperPgrp); n != 1 || helperPgrp <= 0 {
+		t.Fatalf("bad helper group %q", sh.skipped)
+	}
 	if !sh.expect("STAT ", 5*time.Second) || !sh.expect("\n", time.Second) {
 		t.Fatal("the child did not report")
 	}
 	// After "pid (comm) ": state ppid pgrp session tty tpgid ...
 	var state string
 	var ppid, pgrp, session, tty, tpgid int
-	fmt.Sscan(sh.skipped, &state, &ppid, &pgrp, &session, &tty, &tpgid)
-	if pgrp != tpgid || pgrp == helperPgrp || helperPgrp == 0 {
+	// Check the parse before signalling anything: a zero group would make
+	// kill target this test's own process group.
+	if n, _ := fmt.Sscan(sh.skipped, &state, &ppid, &pgrp, &session, &tty, &tpgid); n != 6 || pgrp <= 0 || tpgid <= 0 {
+		t.Fatalf("bad child status %q", sh.skipped)
+	}
+	if pgrp != tpgid || pgrp == helperPgrp {
 		t.Fatalf("child group %d, terminal's %d, session's %d: the child should own the terminal alone", pgrp, tpgid, helperPgrp)
 	}
-	unix.Kill(-tpgid, unix.SIGINT) // what the terminal does on ctrl-c
+	if err := unix.Kill(-tpgid, unix.SIGINT); err != nil { // what the terminal does on ctrl-c
+		t.Fatal(err)
+	}
 	if !sh.expect("HELPER-ALIVE", 5*time.Second) {
 		t.Fatalf("the session took the child's ctrl-c: %q", sh.out.String())
 	}

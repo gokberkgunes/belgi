@@ -66,7 +66,7 @@ type Term struct {
 	pasteLossy   bool    // part of the paste was dropped
 	held         bool    // a partial paste opener waits, past inputDelay, for its next byte
 	ready        []Event // pastes completed while keys were dropped, for Next
-	late         string  // the rest of the opener, after a lone Escape timed out
+	escExpired   bool    // a lone Escape timed out: the rest of an opener may follow
 }
 
 // Open enters raw mode, switches to the alternate screen, and enables

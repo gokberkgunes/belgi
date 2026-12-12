@@ -105,27 +105,15 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 			t.ready = t.ready[1:]
 			return event, nil
 		}
-	decoding:
 		for len(t.input) > 0 {
+			if t.lateOpener() {
+				break // wait for the next byte
+			}
 			if t.pasting {
 				if event := t.readPaste(); event.Kind != 0 {
 					return event, nil
 				}
 				break // a paste ends at its closer, however long that takes
-			}
-			if t.late != "" {
-				// A lone Escape timed out; if the rest of the opener comes
-				// next, at any delay, it was a paste after all.
-				switch {
-				case bytes.HasPrefix(t.input, []byte(t.late)):
-					t.input, t.late = t.input[len(t.late):], ""
-					t.pasting = true
-					continue
-				case bytes.HasPrefix([]byte(t.late), t.input):
-					break decoding // wait for the next byte
-				default:
-					t.late = ""
-				}
 			}
 			// Two bytes or more of the opener ("\x1b[" up to "\x1b[200")
 			// never time out into Escape: nothing is reported until the
@@ -155,7 +143,7 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 				break
 			}
 			if expired && used == 1 && event == key("esc") {
-				t.late = pasteOpener[1:] // a lone Escape: maybe a split opener
+				t.escExpired = true // a lone Escape: maybe a split opener
 			}
 			t.input = t.input[used:]
 			t.partialUntil, t.held = time.Time{}, false
@@ -273,7 +261,7 @@ func (t *Term) resetInput() {
 	t.pasteLossy = false
 	t.partialUntil = time.Time{}
 	t.held = false
-	t.late = ""
+	t.escExpired = false
 	t.ready = nil
 }
 
@@ -303,15 +291,8 @@ const maxReady = 16
 // left open, its closer not yet come.
 func (t *Term) dropKeys() (open bool) {
 	opener := []byte(pasteOpener)
-	if !t.pasting && t.late != "" {
-		switch {
-		case bytes.HasPrefix(t.input, []byte(t.late)): // the opener, completed
-			t.input, t.pasting, t.late = t.input[len(t.late):], true, ""
-		case strings.HasPrefix(t.late, string(t.input)): // it may still be coming
-			return false
-		default:
-			t.late = ""
-		}
+	if t.lateOpener() {
+		return false
 	}
 	for len(t.input) > 0 {
 		if t.pasting {
@@ -339,6 +320,26 @@ func (t *Term) dropKeys() (open bool) {
 	}
 	t.held = false
 	return t.pasting
+}
+
+// lateOpener looks at the input after a lone Escape that timed out: if
+// the rest of the paste opener comes next, at any delay, it was a paste
+// after all, and the paste starts. It reports whether the input so far
+// is a part of that rest, so that more must be waited for.
+func (t *Term) lateOpener() (wait bool) {
+	if !t.escExpired || t.pasting {
+		return false
+	}
+	rest := pasteOpener[1:]
+	switch {
+	case strings.HasPrefix(string(t.input), rest):
+		t.input, t.pasting, t.escExpired = t.input[len(rest):], true, false
+	case strings.HasPrefix(rest, string(t.input)):
+		return true
+	default:
+		t.escExpired = false
+	}
+	return false
 }
 
 // addReady queues a completed paste for Next. Past maxReady, it is

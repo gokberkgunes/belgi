@@ -182,3 +182,71 @@ func TestResumeWithoutTerminalStopsAgain(t *testing.T) {
 		t.Fatalf("after fg, q did not end the helper: %q", sh.out.String())
 	}
 }
+
+// RECHECK 6: Ctrl-Z while the terminal isn't reading. The screen reset on
+// the way out can't be written, but that is only the screen: the session
+// must still stop, and resume and work once output flows again.
+func TestStopWithOutputPaused(t *testing.T) {
+	master, slave := openPty(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "BELGI_HELPER=stop")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	defer unix.Kill(pid, unix.SIGKILL)
+	// Wait4 here rather than cmd.Wait: stops must be seen too.
+	wait := func(want func(unix.WaitStatus) bool, d time.Duration) (unix.WaitStatus, bool) {
+		var ws unix.WaitStatus
+		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			if p, _ := unix.Wait4(pid, &ws, unix.WUNTRACED|unix.WNOHANG, nil); p == pid && want(ws) {
+				return ws, true
+			}
+		}
+		return ws, false
+	}
+	drain := func() { // read what the helper wrote, so the pty doesn't fill
+		fds := []unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}
+		buf := make([]byte, 4096)
+		for {
+			if n, _ := unix.Poll(fds, 20); n <= 0 {
+				return
+			}
+			if n, _ := unix.Read(int(master.Fd()), buf); n <= 0 {
+				return
+			}
+		}
+	}
+	for end := time.Now().Add(5 * time.Second); !raw(t, slave); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the helper never took the terminal")
+		}
+		drain()
+	}
+	drain()
+	unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOOFF)
+	unix.Write(int(master.Fd()), []byte("\x1a"))
+	if _, ok := wait(func(ws unix.WaitStatus) bool { return ws.Stopped() }, 3*time.Second); !ok {
+		unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON)
+		t.Fatal("ctrl-z with output paused did not stop the session")
+	}
+	if raw(t, slave) {
+		t.Error("stopped, but the terminal settings were not restored")
+	}
+	unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON)
+	drain()
+	unix.Kill(pid, unix.SIGCONT)
+	for end := time.Now().Add(3 * time.Second); !raw(t, slave); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the session did not take the terminal back after resuming")
+		}
+		drain()
+	}
+	unix.Write(int(master.Fd()), []byte("q"))
+	ws, ok := wait(func(ws unix.WaitStatus) bool { return ws.Exited() }, 3*time.Second)
+	if !ok || ws.ExitStatus() != 0 {
+		t.Fatalf("after resuming, q did not end the session cleanly: %v (exited %v)", ws, ok)
+	}
+}

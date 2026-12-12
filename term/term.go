@@ -126,7 +126,7 @@ func (t *Term) enter() error {
 	}
 	t.old = old
 	if err := t.write("\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h"); err != nil {
-		return errors.Join(err, t.leave())
+		return errors.Join(err, t.leaveAll())
 	}
 	t.refreshSize()
 	t.prev = nil
@@ -142,22 +142,33 @@ func (t *Term) write(s string) error {
 	return t.out.Flush()
 }
 
-func (t *Term) leave() error {
+// leave restores the terminal: its settings first, then the screen. If
+// the settings can't be restored, the session stays as it was, still
+// active, and nothing else is done. The screen reset is best effort: a
+// terminal that isn't reading gets 150 ms, and its error is reported
+// separately, so a handoff can go on without it.
+func (t *Term) leave() (restore, display error) {
 	if t.old == nil {
-		return nil
+		return nil, nil
 	}
-	old := t.old
+	if err := term.Restore(t.in, t.old); err != nil {
+		return err, nil
+	}
 	t.old = nil
 	t.interruptInput()
-	restoreErr := term.Restore(t.in, old)
-	// A canceled or blocked frame must not delay restoring the TTY.
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	_, displayErr := (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
-	if t.ctx.Err() != nil && errors.Is(displayErr, context.DeadlineExceeded) {
-		displayErr = nil
+	_, display = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
+	if t.ctx.Err() != nil && errors.Is(display, context.DeadlineExceeded) {
+		display = nil
 	}
-	return errors.Join(displayErr, restoreErr)
+	return nil, display
+}
+
+// leaveAll is leave with both errors in one.
+func (t *Term) leaveAll() error {
+	restore, display := t.leave()
+	return errors.Join(restore, display)
 }
 
 // resetSequence undoes what enter turns on.
@@ -170,7 +181,7 @@ const resetSequence = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?
 func (t *Term) Close() error {
 	t.closed.Store(true)
 	t.closing.Lock()
-	err := errors.Join(t.leave(), t.closeOutput())
+	err := errors.Join(t.leaveAll(), t.closeOutput())
 	t.closing.Unlock()
 	t.stopSignals() // and waits for the watcher, which needs no lock now
 	if t.cancel != nil {
@@ -209,8 +220,11 @@ func (t *Term) Suspend(fn func() error) (err error) {
 	if t.old == nil {
 		return errInactive
 	}
-	if err := t.leave(); err != nil {
-		return err
+	// Only failing to restore the settings stops the handoff; the
+	// session is then still active. A screen reset that couldn't be
+	// written is not worth stranding the user over.
+	if restore, _ := t.leave(); restore != nil {
+		return restore
 	}
 	t.handOff(true)
 	defer func() {

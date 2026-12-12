@@ -165,6 +165,28 @@ func (t *Term) leave() (restore, display error) {
 	return nil, display
 }
 
+// leaveFinal is leave for Close: the session ends even if the settings
+// can't be restored, since its descriptors are about to be released. The
+// screen reset is tried once either way, while the output is still ours.
+func (t *Term) leaveFinal() error {
+	if t.old == nil {
+		return nil
+	}
+	restore := term.Restore(t.in, t.old)
+	t.old = nil
+	t.resetInput()
+	var display error
+	if t.outFD >= 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		_, display = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
+		cancel()
+		if t.ctx != nil && t.ctx.Err() != nil && errors.Is(display, context.DeadlineExceeded) {
+			display = nil
+		}
+	}
+	return errors.Join(restore, display)
+}
+
 // leaveAll is leave with both errors in one.
 func (t *Term) leaveAll() error {
 	restore, display := t.leave()
@@ -181,7 +203,7 @@ const resetSequence = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?
 func (t *Term) Close() error {
 	t.closed.Store(true)
 	t.closing.Lock()
-	err := errors.Join(t.leaveAll(), t.closeOutput())
+	err := errors.Join(t.leaveFinal(), t.closeOutput())
 	t.closing.Unlock()
 	t.stopSignals() // and waits for the watcher, which needs no lock now
 	if t.cancel != nil {

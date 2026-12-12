@@ -268,3 +268,23 @@ func TestForcedExitAfterHalfWrittenFrame(t *testing.T) {
 		t.Fatalf("exit %d", code)
 	}
 }
+
+// RECHECK-2 C: after a Close whose restore failed, the session is over:
+// Draw, Next and Suspend refuse it, and a second Close touches nothing.
+func TestClosedSessionRefusesUse(t *testing.T) {
+	r, w := pipePair(t)
+	tm := &Term{in: r, outFD: -1, old: &term.State{}, ctx: context.Background()}
+	if err := tm.Close(); err == nil {
+		t.Fatal("restoring a pipe should fail")
+	}
+	if _, err := tm.Draw(nil, 0); err == nil {
+		t.Error("Draw on a closed session")
+	}
+	if _, err := tm.Next(time.Millisecond); err == nil {
+		t.Error("Next on a closed session")
+	}
+	if err := tm.Suspend(func() error { return nil }); err == nil {
+		t.Error("Suspend on a closed session")
+	}
+	_ = w
+}

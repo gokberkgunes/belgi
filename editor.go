@@ -165,22 +165,59 @@ func (e *Editor) Line(width int) (line term.Line, cursor int) {
 	if width <= 0 {
 		return nil, 0
 	}
-	for e.off < e.at && e.width(e.off, e.at) > width-1 {
-		next := e.glyphEnd(e.off)
-		if next > e.at {
+	// Each step below measures at most a view's width of glyphs, so a
+	// long text costs no more than a short one.
+	room := width - 1 // a cell for the cursor after the last glyph
+
+	// Scroll right only as far as the cursor needs: walk back from it
+	// while the glyphs fit, but not past the current scroll position.
+	start, used := e.at, 0
+	for start > e.off {
+		prev := e.glyphStart(start - 1)
+		w := e.glyphWidth(prev, start)
+		if used+w > room {
 			break
 		}
-		e.off = next
+		start, used = prev, used+w
 	}
+	e.off = start
+
 	// After a deletion leaves room on the right, scroll back to fill it.
+	tail := e.cells(e.off, len(e.text), width)
 	for e.off > 0 {
 		prev := e.glyphStart(e.off - 1)
-		if e.width(prev, len(e.text))+1 > width {
+		w := e.glyphWidth(prev, e.off)
+		if tail+w+1 > width {
 			break
 		}
-		e.off = prev
+		tail, e.off = tail+w, prev
 	}
-	return Fit(term.Text(string(e.text[e.off:]), term.Plain), width), e.width(e.off, e.at)
+
+	// Only the glyphs that fit are turned into the line.
+	end, shown := e.off, 0
+	for end < len(e.text) {
+		next := e.glyphEnd(end)
+		w := e.glyphWidth(end, next)
+		if shown+w > width {
+			break
+		}
+		end, shown = next, shown+w
+	}
+	visible := term.Text(string(e.text[e.off:end]), term.Plain)
+	return Fit(visible, width), e.cells(e.off, e.at, width)
 }
 
-func (e *Editor) width(from, to int) int { return term.Width(string(e.text[from:to])) }
+// glyphWidth is the width in cells of the glyph text[from:to].
+func (e *Editor) glyphWidth(from, to int) int { return term.Width(string(e.text[from:to])) }
+
+// cells is the width of text[from:to], counting only until it passes
+// limit, so it is cheap for a long text.
+func (e *Editor) cells(from, to, limit int) int {
+	n := 0
+	for i := from; i < to && n <= limit; {
+		next := e.glyphEnd(i)
+		n += e.glyphWidth(i, next)
+		i = next
+	}
+	return n
+}

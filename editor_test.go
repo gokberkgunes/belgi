@@ -1,6 +1,7 @@
 package belgi
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -207,7 +208,14 @@ func FuzzEditor(f *testing.F) {
 			default:
 				e.Key(fuzzPieces[int(op)%len(fuzzPieces)])
 			}
+			ref := e
+			ref.text = slices.Clone(e.text)
+			wantLine, wantCol := ref.referenceLine(width)
 			line, col := e.Line(width)
+			if text(line) != text(wantLine) || col != wantCol || e.off != ref.off {
+				t.Fatalf("Line(%d) of %q = %q, %d (off %d), reference %q, %d (off %d)",
+					width, string(e.text), text(line), col, e.off, text(wantLine), wantCol, ref.off)
+			}
 			if e.off < 0 || e.off > e.at || e.at > len(e.text) {
 				t.Fatalf("off %d, at %d, len %d", e.off, e.at, len(e.text))
 			}
@@ -222,4 +230,34 @@ func FuzzEditor(f *testing.F) {
 			}
 		}
 	})
+}
+
+// referenceLine is Line as it was before H4: it measures the whole text
+// again at every step, which is slow but plainly right. FuzzEditor checks
+// that Line gives the same result.
+func (e *Editor) referenceLine(width int) (term.Line, int) {
+	w := func(from, to int) int { return term.Width(string(e.text[from:to])) }
+	e.at = min(max(e.at, 0), len(e.text))
+	if e.at > 0 && e.at < len(e.text) && term.RuneWidth(e.text[e.at]) == 0 {
+		e.at = e.glyphEnd(e.at)
+	}
+	e.off = e.glyphStart(min(max(e.off, 0), e.at))
+	if width <= 0 {
+		return nil, 0
+	}
+	for e.off < e.at && w(e.off, e.at) > width-1 {
+		next := e.glyphEnd(e.off)
+		if next > e.at {
+			break
+		}
+		e.off = next
+	}
+	for e.off > 0 {
+		prev := e.glyphStart(e.off - 1)
+		if w(prev, len(e.text))+1 > width {
+			break
+		}
+		e.off = prev
+	}
+	return Fit(term.Text(string(e.text[e.off:]), term.Plain), width), w(e.off, e.at)
 }

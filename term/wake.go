@@ -42,7 +42,11 @@ func (w *waker) wake(why uint32) {
 	}
 	one := [8]byte{1}
 	// EAGAIN means the counter is full, so a wake is already pending.
-	_, _ = unix.Write(w.fd, one[:])
+	for {
+		if _, err := unix.Write(w.fd, one[:]); err != unix.EINTR {
+			return
+		}
+	}
 }
 
 // take clears and reports whether why was pending.

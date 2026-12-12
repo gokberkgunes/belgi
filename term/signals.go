@@ -15,30 +15,48 @@ import (
 // second restores the terminal and exits.
 var quitSignals = []os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT, unix.SIGQUIT}
 
+// watchSignals starts a watcher per kind of signal, each with its own
+// channel. Go drops a signal when its channel is full, so a flood of
+// resizes must not share a channel with quit signals. Signals of one kind
+// can still merge, as Unix merges them anyway: one redraw serves many
+// resizes, and quit signals have room for a first and a second.
 func (t *Term) watchSignals() {
-	t.signals = make(chan os.Signal, 4)
+	t.sigChans = []chan os.Signal{make(chan os.Signal, 1), make(chan os.Signal, 1), make(chan os.Signal, 4)}
 	t.watching = make(chan struct{})
-	signal.Notify(t.signals, append([]os.Signal{unix.SIGWINCH, unix.SIGTSTP}, quitSignals...)...)
-	go t.watch(t.signals, t.watching)
+	for i, sigs := range [][]os.Signal{{unix.SIGWINCH}, {unix.SIGTSTP}, quitSignals} {
+		signal.Notify(t.sigChans[i], sigs...)
+	}
+	done := make(chan struct{}, len(t.sigChans))
+	for _, c := range t.sigChans {
+		go t.watch(c, done)
+	}
+	go func(n int, all chan<- struct{}) {
+		for range n {
+			<-done
+		}
+		close(all)
+	}(len(t.sigChans), t.watching)
 }
 
 // stopSignals unregisters the session's signals and waits for the
-// watcher to finish, so no stale signal acts after Close.
+// watchers to finish, so no stale signal acts after Close.
 func (t *Term) stopSignals() {
-	if t.signals == nil {
+	if t.sigChans == nil {
 		return
 	}
-	signal.Stop(t.signals)
-	close(t.signals) // ends watch; Stop means no more sends
+	for _, c := range t.sigChans {
+		signal.Stop(c)
+		close(c) // ends its watcher; Stop means no more sends
+	}
 	<-t.watching
-	t.signals, t.watching = nil, nil
+	t.sigChans, t.watching = nil, nil
 }
 
 // watch turns signals into wakes until signals is closed. It runs on its
 // own goroutine, so it touches only the waker and fields set before it
 // started.
 func (t *Term) watch(signals <-chan os.Signal, done chan<- struct{}) {
-	defer close(done)
+	defer func() { done <- struct{}{} }()
 	for sig := range signals {
 		switch sig {
 		case unix.SIGWINCH:

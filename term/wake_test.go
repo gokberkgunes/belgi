@@ -1,6 +1,7 @@
 package term
 
 import (
+	"math/rand/v2"
 	"os"
 	"strings"
 	"testing"
@@ -79,7 +80,7 @@ func TestWakeAfterCloseIsHarmless(t *testing.T) {
 func TestResizeAndWakeBothArrive(t *testing.T) {
 	tm, _ := session(t)
 	signals := make(chan os.Signal, 1)
-	go tm.watch(signals, make(chan struct{}))
+	go tm.watch(signals, make(chan struct{}, 1))
 	defer close(signals)
 	signals <- unix.SIGWINCH
 	tm.Wake()
@@ -112,7 +113,7 @@ func TestQuitSignals(t *testing.T) {
 	tm.exit = func(code int) { exited <- code }
 
 	signals := make(chan os.Signal, 1)
-	go tm.watch(signals, make(chan struct{}))
+	go tm.watch(signals, make(chan struct{}, 1))
 	defer close(signals)
 
 	signals <- unix.SIGTSTP
@@ -140,5 +141,60 @@ func TestQuitSignals(t *testing.T) {
 	var buf [64]byte
 	if n, _ := unix.Read(p[0], buf[:]); !strings.Contains(string(buf[:n]), "\x1b[?1049l") {
 		t.Errorf("forced exit should leave the alternate screen: %q", buf[:n])
+	}
+}
+
+// Plan part 6: in each of 1000 rounds, a random mix of Wake, resize,
+// SIGTSTP and a typed key goes in at once. Each must come out exactly
+// once, with nothing extra; a watchdog catches a hang.
+func TestMixedReasonsRounds(t *testing.T) {
+	tm, in := session(t)
+	resize, stop := make(chan os.Signal, 1), make(chan os.Signal, 1)
+	go tm.watch(resize, make(chan struct{}, 1))
+	go tm.watch(stop, make(chan struct{}, 1))
+	defer close(resize)
+	defer close(stop)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for round := range 1000 {
+		want := map[string]bool{}
+		mix := rng.IntN(15) + 1
+		if mix&1 != 0 {
+			tm.Wake()
+			want["wake"] = true
+		}
+		if mix&2 != 0 {
+			resize <- unix.SIGWINCH
+			want["resize"] = true
+		}
+		if mix&4 != 0 {
+			stop <- unix.SIGTSTP
+			want["ctrl-z"] = true
+		}
+		if mix&8 != 0 {
+			unix.Write(in, []byte("j\x1b[999zk")) // an unknown sequence between keys
+			want["j"], want["k"] = true, true
+		}
+		got := map[string]bool{}
+		deadline := time.Now().Add(2 * time.Second)
+		for len(got) < len(want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: hung with %v of %v", round, got, want)
+			}
+			ev, err := tm.Next(time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := map[EventKind]string{EventWake: "wake", EventResize: "resize"}[ev.Kind]
+			if ev.Kind == EventKey {
+				name = ev.Text
+			}
+			if name == "" || !want[name] || got[name] {
+				t.Fatalf("round %d: unexpected %+v (want %v, got %v)", round, ev, want, got)
+			}
+			got[name] = true
+		}
+		if ev, _ := tm.Next(time.Millisecond); ev.Kind != EventTimeout {
+			t.Fatalf("round %d: extra event %+v", round, ev)
+		}
 	}
 }

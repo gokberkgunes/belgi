@@ -19,6 +19,8 @@ func TestMain(m *testing.M) {
 	switch os.Getenv("BELGI_HELPER") {
 	case "open":
 		helperOpen()
+	case "saturate":
+		helperSaturate()
 	}
 	os.Exit(m.Run())
 }
@@ -36,6 +38,42 @@ func helperOpen() {
 	default:
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(4)
+	}
+}
+
+// helperSaturate holds the watcher up, floods it with SIGWINCH until
+// signals would be dropped, sends SIGTERM, then lets it go. It exits 0 if
+// the quit got through, 1 if not.
+func helperSaturate() {
+	w, err := newWaker()
+	if err != nil {
+		os.Exit(2)
+	}
+	t := &Term{waker: w, cancel: func() {}, exit: func(int) {}}
+	t.watchSignals()
+	w.mu.Lock() // the watcher blocks on its first wake
+	for range 50 {
+		unix.Kill(os.Getpid(), unix.SIGWINCH)
+		time.Sleep(time.Millisecond)
+	}
+	unix.Kill(os.Getpid(), unix.SIGTERM)
+	time.Sleep(50 * time.Millisecond)
+	w.mu.Unlock()
+	time.Sleep(200 * time.Millisecond)
+	if t.quit.Load() == int32(unix.SIGTERM) && t.waker.take(wakeQuit) {
+		os.Exit(0)
+	}
+	os.Exit(1)
+}
+
+// M3: a flood of resizes while the watcher is slow must not push out a
+// quit signal. In a child process, since it signals itself.
+func TestResizeFloodKeepsQuit(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "BELGI_HELPER=saturate")
+	err := cmd.Run()
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("the quit was lost behind resizes (exit %d, %v)", code, err)
 	}
 }
 
@@ -132,12 +170,15 @@ func TestQueuedQuitAfterCloseDoesNotExit(t *testing.T) {
 	tm := &Term{waker: w, orig: &term.State{}, in: -1, outFD: -1}
 	tm.exit = func(code int) { t.Errorf("exit(%d) after Close", code) }
 	tm.cancel = func() {}
-	tm.signals = make(chan os.Signal, 4)
+	quits := make(chan os.Signal, 4)
+	tm.sigChans = []chan os.Signal{quits}
 	tm.watching = make(chan struct{})
-	tm.signals <- unix.SIGTERM
-	tm.signals <- unix.SIGHUP
+	quits <- unix.SIGTERM
+	quits <- unix.SIGHUP
 	w.mu.Lock() // the watcher blocks in wake on the first signal
-	go tm.watch(tm.signals, tm.watching)
+	done := make(chan struct{}, 1)
+	go tm.watch(quits, done)
+	go func() { <-done; close(tm.watching) }()
 	closed := make(chan error, 1)
 	go func() { closed <- tm.Close() }()
 	for !tm.closed.Load() {

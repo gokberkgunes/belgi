@@ -32,8 +32,8 @@ type Term struct {
 	ctx       context.Context
 	out       *bufio.Writer
 	old       *term.State
-	orig      *term.State // the terminal before Open, for forceExit
-	signals   chan os.Signal
+	orig      *term.State      // the terminal before Open, for forceExit
+	sigChans  []chan os.Signal // one per kind of signal; see watchSignals
 	waker     *waker
 	quit      atomic.Int32 // the first quit signal, 0 for none
 	cancel    context.CancelFunc

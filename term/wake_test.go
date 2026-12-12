@@ -199,20 +199,29 @@ func TestMixedReasonsRounds(t *testing.T) {
 	}
 }
 
-// L4: a resize event repaints everything only if the size changed. Stop
-// sends one after fg, and re-entering already repainted: a second full
-// repaint for the same size was wasted. A real change still repaints.
-func TestResizeRepaintsOnlyOnChange(t *testing.T) {
+// L4 and RECHECK 5: the resize event Stop sends after a resume doesn't
+// repaint again (resuming already did), but a real SIGWINCH always does,
+// even when the size ends where it was: a shrink and grow while stopped
+// can leave the screen damaged.
+func TestResizeRepaints(t *testing.T) {
 	tm, _ := session(t)
 	tm.width, tm.height = 80, 24 // what refreshSize falls back to on a pipe
 	tm.prev = [][]cell{{}}
-	tm.waker.wake(wakeResize)
+	tm.waker.wake(wakeResume)
 	if ev, _ := tm.Next(time.Second); ev.Kind != EventResize || tm.prev == nil {
-		t.Fatalf("same size: event %+v, screen invalidated %v", ev, tm.prev == nil)
+		t.Fatalf("after a resume: event %+v, screen invalidated %v", ev, tm.prev == nil)
 	}
-	tm.width = 100
 	tm.waker.wake(wakeResize)
 	if ev, _ := tm.Next(time.Second); ev.Kind != EventResize || tm.prev != nil {
-		t.Fatalf("new size: event %+v, screen invalidated %v", ev, tm.prev == nil)
+		t.Fatalf("real SIGWINCH, same size: event %+v, screen invalidated %v", ev, tm.prev == nil)
+	}
+	tm.prev = [][]cell{{}}
+	tm.waker.wake(wakeResume)
+	tm.waker.wake(wakeResize)
+	if ev, _ := tm.Next(time.Second); ev.Kind != EventResize || tm.prev != nil {
+		t.Fatalf("both: event %+v, screen invalidated %v", ev, tm.prev == nil)
+	}
+	if ev, _ := tm.Next(10 * time.Millisecond); ev.Kind != EventTimeout {
+		t.Fatalf("both together give one event, got another: %+v", ev)
 	}
 }

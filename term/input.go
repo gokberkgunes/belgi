@@ -80,12 +80,15 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 			if t.waker.take(wakeStop) {
 				return key("ctrl-z"), nil
 			}
-			if t.waker.take(wakeResize) {
-				// Repaint everything only if the size changed: a resume
-				// after Stop has already repainted at the same size.
+			resized, resumed := t.waker.take(wakeResize), t.waker.take(wakeResume)
+			if resized || resumed {
+				// A real SIGWINCH always repaints: even at the same size,
+				// a shrink and grow may have damaged the screen. The event
+				// Stop sends after a resume repaints only on a new size:
+				// resuming has already repainted.
 				w, h := t.width, t.height
 				t.refreshSize()
-				if t.width != w || t.height != h {
+				if resized || t.width != w || t.height != h {
 					t.prev = nil
 				}
 				return Event{Kind: EventResize}, nil

@@ -129,7 +129,7 @@ func (t *Term) forceExit(sig unix.Signal) {
 func (t *Term) Stop() error {
 	err := t.Suspend(stopSelf)
 	if t.waker != nil {
-		t.waker.wake(wakeResize)
+		t.waker.wake(wakeResume)
 	}
 	return err
 }

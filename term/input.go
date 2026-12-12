@@ -73,29 +73,8 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 	}
 	var buf [256]byte
 	for {
-		if t.waker != nil {
-			if t.waker.take(wakeQuit) {
-				return Event{Kind: EventQuit, Text: unix.SignalName(unix.Signal(t.quit.Load()))}, nil
-			}
-			if t.waker.take(wakeStop) {
-				return key("ctrl-z"), nil
-			}
-			resized, resumed := t.waker.take(wakeResize), t.waker.take(wakeResume)
-			if resized || resumed {
-				// A real SIGWINCH always repaints: even at the same size,
-				// a shrink and grow may have damaged the screen. The event
-				// Stop sends after a resume repaints only on a new size:
-				// resuming has already repainted.
-				w, h := t.width, t.height
-				t.refreshSize()
-				if resized || t.width != w || t.height != h {
-					t.prev = nil
-				}
-				return Event{Kind: EventResize}, nil
-			}
-			if t.waker.take(wakeCall) {
-				return Event{Kind: EventWake}, nil
-			}
+		if event, ok := t.pending(); ok {
+			return event, nil
 		}
 
 		now := time.Now()
@@ -202,6 +181,37 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 			t.input = append(t.input, buf[:n]...)
 		}
 	}
+}
+
+// pending returns what the waker has to report, in this order: a quit, a
+// stop, a resize or resume, a Wake.
+func (t *Term) pending() (Event, bool) {
+	if t.waker == nil {
+		return Event{}, false
+	}
+	if t.waker.take(wakeQuit) {
+		return Event{Kind: EventQuit, Text: unix.SignalName(unix.Signal(t.quit.Load()))}, true
+	}
+	if t.waker.take(wakeStop) {
+		return key("ctrl-z"), true
+	}
+	resized, resumed := t.waker.take(wakeResize), t.waker.take(wakeResume)
+	if resized || resumed {
+		// A real SIGWINCH always repaints: even at the same size, a
+		// shrink and grow may have damaged the screen. The event Stop
+		// sends after a resume repaints only on a new size: resuming has
+		// already repainted.
+		w, h := t.width, t.height
+		t.refreshSize()
+		if resized || t.width != w || t.height != h {
+			t.prev = nil
+		}
+		return Event{Kind: EventResize}, true
+	}
+	if t.waker.take(wakeCall) {
+		return Event{Kind: EventWake}, true
+	}
+	return Event{}, false
 }
 
 // DiscardInput drops what was typed while the program was stuck: it reads

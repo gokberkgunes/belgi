@@ -58,10 +58,47 @@ the interval to render. For an external editor, run it through
 `screen.Suspend(cmd.Run)` with the command's standard streams connected to
 the terminal.
 
+## Signals and other programs
+
 Bind "ctrl-z" to `screen.Stop()` to return to the shell; a SIGTSTP from
-outside arrives as the same key. SIGTERM, SIGHUP, SIGINT and SIGQUIT make
-`Next` return `EventQuit`, so the program can save and close. A second one
-restores the terminal and exits, in case the program is stuck.
+outside arrives as the same key. If the shell resumes the program without
+giving it the terminal (`bg`, or a bare `kill -CONT`), it stops again
+rather than take the terminal from the shell.
+
+SIGTERM, SIGHUP, SIGINT and SIGQUIT make `Next` return `EventQuit`, so the
+program can save and close. A second one restores the terminal and exits
+with status 128 plus the signal number, in case the program is stuck.
+Signals are watched from the start of `Open`: a quit signal while it is
+still setting up makes it undo what it did and return `ErrInterrupted`.
+Once `Close` begins, quit signals are ignored. Unix merges signals of one
+kind that arrive close together, so count on a first and a second quit,
+not on the exact number.
+
+While `Suspend` runs another program, the keyboard's signals are that
+program's, as in a shell: ctrl-z stops both, and ctrl-c and ctrl-\ reach
+only the other program. SIGTERM and SIGHUP still count as quits, and a
+forced exit then leaves the terminal alone, since the other program
+owns it.
+
+## Output errors
+
+After `Draw` fails, the next `Draw` repaints the whole screen. Once a quit
+signal is pending, a `Draw` that would wait for a terminal that has
+stopped reading returns `ErrInterrupted`, so the program can close. When
+the terminal can't take any output at all, restoring its settings still
+works, but clearing the screen is best effort.
+
+## Input
+
+Bytes that are not UTF-8 arrive as `EventInvalid`, not as characters, so
+they can't silently change what is typed; a valid U+FFFD is an ordinary
+key. A paste arrives whole as `EventPaste`, even when the terminal splits
+its markers over a slow link or a handoff interrupts it, so pasted text is
+never taken for keys. `Lossy` marks a paste that lost something: bytes
+that were not UTF-8, text past 64 KiB, a paste interrupted by a handoff,
+or one whose end marker never came (it ends after a quiet second).
+`Editor.Paste` reports whether the text went in unchanged, so a passphrase
+prompt can refuse anything else.
 
 When a background task finishes, call `screen.Wake()` from its goroutine:
 `Next` returns `EventWake`, and the loop redraws. `Wake` is the only method

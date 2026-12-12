@@ -72,5 +72,16 @@ For text input, feed keys and pastes to a `belgi.Editor`. `Line` returns
 the visible text and the cursor's column; pass that position to
 `screen.ShowCursor` so the terminal draws its own cursor there.
 
+## Characters and widths
+
+belgi measures text glyph by glyph: a character with the combining marks
+after it (such as e and an accent), or a character followed by the emoji
+presentation selector U+FE0F. CJK and the common emoji are two cells wide.
+The editor's cursor, backspace, `Cut`, `Wrap` and `Width` all use these
+rules. Some sequences a reader sees as one character are treated as their
+parts: an emoji with a skin-tone modifier (backspace on 👍🏽 leaves 👍),
+emoji joined with U+200D, flags and keycaps. Terminals also disagree on
+the width of some of these, so no table can match every terminal.
+
 The terminal renderer and width tables are based on the code shared by yurt
 and raf. Run `go test ./...` to check the library.

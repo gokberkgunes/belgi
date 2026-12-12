@@ -10,6 +10,9 @@ import (
 )
 
 // Editor is a one-line text input. The zero value is empty and ready.
+// The cursor moves by glyph: a character and the marks after it. Emoji
+// with skin-tone modifiers or joiners count as their parts; see the
+// README.
 // Feed it keys with Key and pasted text with Paste, draw it with Line,
 // and place the terminal's cursor where Line says.
 type Editor struct {

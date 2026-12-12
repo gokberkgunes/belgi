@@ -89,8 +89,13 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 				return key("ctrl-z"), nil
 			}
 			if t.waker.take(wakeResize) {
+				// Repaint everything only if the size changed: a resume
+				// after Stop has already repainted at the same size.
+				w, h := t.width, t.height
 				t.refreshSize()
-				t.prev = nil
+				if t.width != w || t.height != h {
+					t.prev = nil
+				}
 				return Event{Kind: EventResize}, nil
 			}
 			if t.waker.take(wakeCall) {

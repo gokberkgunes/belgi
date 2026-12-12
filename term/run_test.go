@@ -255,15 +255,20 @@ func helperThirdChild() {
 	os.Exit(0)
 }
 
-// helperSibling takes the terminal, makes it raw, records its group and
-// settings, and gives the terminal back to BELGI_OWNER when told to.
+// helperSibling takes the terminal (once told to, with BELGI_WAIT), makes
+// it raw, records its group and settings, and when told to puts its
+// settings back and gives the terminal back to BELGI_OWNER.
 func helperSibling() {
 	dir := os.Getenv("BELGI_DIR")
+	for os.Getenv("BELGI_WAIT") != "" && !exists(filepath.Join(dir, "start")) {
+		time.Sleep(time.Millisecond)
+	}
 	signal.Ignore(unix.SIGTTOU) // taking the terminal from the background
 	if unix.IoctlSetPointerInt(0, unix.TIOCSPGRP, unix.Getpgrp()) != nil {
 		os.Exit(7)
 	}
 	tio, _ := unix.IoctlGetTermios(0, unix.TCGETS)
+	found := *tio
 	tio.Lflag &^= unix.ECHO | unix.ICANON
 	unix.IoctlSetTermios(0, unix.TCSETS, tio)
 	os.WriteFile(filepath.Join(dir, "taken.tmp"), []byte(fmt.Sprintf("%d %d", unix.Getpgrp(), tio.Lflag)), 0o600)
@@ -273,9 +278,9 @@ func helperSibling() {
 	}
 	var owner int
 	fmt.Sscan(os.Getenv("BELGI_OWNER"), &owner)
+	unix.IoctlSetTermios(0, unix.TCSETS, &found)
 	unix.IoctlSetPointerInt(0, unix.TIOCSPGRP, owner)
 	unix.Kill(-owner, unix.SIGCONT) // as fg would
-	os.Exit(0)
 }
 
 func exists(path string) bool {
@@ -426,5 +431,138 @@ func TestRunStopThatVanished(t *testing.T) {
 	sh, cmd, _ := startHelper(t, "runvanish")
 	if code := waitHelper(t, sh, cmd); code != 0 {
 		t.Fatalf("helper exit %d: %q", code, sh.out.String())
+	}
+}
+
+// helperRunLaunch starts an independent job (a sibling in a group of its
+// own), opens a session and runs a command that records that it started.
+// With BELGI_CASE=reset, the sibling takes the terminal when the test
+// says, while Suspend writes its screen reset; with BELGI_CASE=background
+// it has the terminal before Run is called, and this program ignores
+// SIGTTOU, so nothing stops it from changing the sibling's settings.
+func helperRunLaunch(which string) {
+	dir := os.Getenv("BELGI_DIR")
+	if which == "background" {
+		signal.Ignore(unix.SIGTTOU)
+	}
+	sib := exec.Command(os.Args[0], "-test.run=^$")
+	sib.Env = append(os.Environ(), "BELGI_HELPER=sibling", "BELGI_WAIT=1", fmt.Sprintf("BELGI_OWNER=%d", unix.Getpgrp()))
+	sib.Stdin, sib.Stdout, sib.Stderr = os.Stdin, os.Stdout, os.Stderr
+	sib.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := sib.Start(); err != nil {
+		os.Exit(7)
+	}
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	os.WriteFile(filepath.Join(dir, "opened"), nil, 0o600)
+	for !exists(filepath.Join(dir, "run")) {
+		time.Sleep(time.Millisecond)
+	}
+	if which == "background" {
+		os.WriteFile(filepath.Join(dir, "start"), nil, 0o600)
+		for !exists(filepath.Join(dir, "taken")) {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	cmd := exec.Command("sh", "-c", `: > "$BELGI_DIR/started"`)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
+	owner, _ := unix.IoctlGetInt(0, unix.TIOCGPGRP)
+	t.Close()
+	fmt.Printf("RUN-ERR=%v\n", err)
+	fmt.Printf("OWNER-OK=%v\n", owner == unix.Getpgrp())
+	os.Exit(0)
+}
+
+// RECHECK-5: another job that has the terminal when the command is to
+// start, having taken it during Suspend's screen reset or before Run was
+// called, keeps it and its settings: Run starts nothing and waits,
+// stopped, until the terminal is given back, then runs the command and
+// finishes with the settings from before.
+func TestRunWaitsForTerminalBeforeStarting(t *testing.T) {
+	for _, which := range []string{"reset", "background"} {
+		dir := t.TempDir()
+		sh, cmd, before := startHelper(t, "runlaunch", "BELGI_DIR="+dir, "BELGI_CASE="+which)
+		pid := cmd.Process.Pid
+		slave := int(sh.slave.Fd())
+		until := func(what string, ok func() bool) {
+			for end := time.Now().Add(5 * time.Second); !ok(); {
+				if time.Now().After(end) {
+					t.Fatalf("%s: %s: %q", which, what, sh.out.String())
+				}
+				sh.expect("\x00never", time.Millisecond)
+			}
+		}
+		until("no session", func() bool { return exists(filepath.Join(dir, "opened")) })
+		if which == "reset" {
+			// Hold output, so the screen reset waits, and take the
+			// terminal once the settings are given up for the handoff.
+			if err := unix.IoctlSetInt(slave, unix.TCXONC, unix.TCOOFF); err != nil {
+				t.Fatal(err)
+			}
+			os.WriteFile(filepath.Join(dir, "run"), nil, 0o600)
+			until("no handoff", func() bool {
+				tio, err := unix.IoctlGetTermios(slave, unix.TCGETS)
+				return err == nil && tio.Lflag&unix.ICANON != 0
+			})
+			os.WriteFile(filepath.Join(dir, "start"), nil, 0o600)
+		} else {
+			os.WriteFile(filepath.Join(dir, "run"), nil, 0o600)
+		}
+		until("the other job did not take the terminal", func() bool { return exists(filepath.Join(dir, "taken")) })
+		taken, err := unix.IoctlGetTermios(slave, unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if which == "reset" {
+			unix.IoctlSetInt(slave, unix.TCXONC, unix.TCOON)
+		}
+		var ws unix.WaitStatus
+		until("the session did not wait", func() bool {
+			p, _ := unix.Wait4(pid, &ws, unix.WUNTRACED|unix.WNOHANG, nil)
+			return p == pid
+		})
+		if !ws.Stopped() {
+			t.Fatalf("%s: the session went on without the terminal (exit %d): %q", which, ws.ExitStatus(), sh.out.String())
+		}
+		var sibling int
+		record, _ := os.ReadFile(filepath.Join(dir, "taken"))
+		fmt.Sscan(string(record), &sibling)
+		fg, err := unix.IoctlGetInt(sh.fd, unix.TIOCGPGRP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tio, err := unix.IoctlGetTermios(slave, unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists(filepath.Join(dir, "started")) {
+			t.Errorf("%s: the command started while another job had the terminal", which)
+		}
+		if sibling <= 0 || fg != sibling {
+			t.Errorf("%s: foreground %d, want the other job's %d", which, fg, sibling)
+		}
+		if *tio != *taken {
+			t.Errorf("%s: the other job's settings changed: lflag %#x, want %#x", which, tio.Lflag, taken.Lflag)
+		}
+		os.WriteFile(filepath.Join(dir, "giveback"), nil, 0o600)
+		if code := waitHelper(t, sh, cmd); code != 0 {
+			t.Fatalf("%s: helper exit %d: %q", which, code, sh.out.String())
+		}
+		if out := sh.out.String(); !strings.Contains(out, "RUN-ERR=<nil>") || !strings.Contains(out, "OWNER-OK=true") {
+			t.Errorf("%s: want Run to succeed with the terminal back: %q", which, out)
+		}
+		if !exists(filepath.Join(dir, "started")) {
+			t.Errorf("%s: the command did not run once the terminal was back", which)
+		}
+		after, err := unix.IoctlGetTermios(slave, unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *after != *before {
+			t.Errorf("%s: settings after: lflag %#x, before: lflag %#x", which, after.Lflag, before.Lflag)
+		}
 	}
 }

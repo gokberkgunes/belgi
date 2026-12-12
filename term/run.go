@@ -36,9 +36,18 @@ const (
 // or from a group that no longer exists. If another live job has taken
 // the terminal meanwhile, Run leaves it that job, settings included, and
 // waits, stopped, until this program is in the foreground again (as after
-// fg). A check of the foreground group and a change of it are two system
-// calls, though: a job that takes the terminal between them can lose it.
+// fg). The same goes before the command starts: Run changes nothing, and
+// starts nothing, while another job has the terminal. A check of the
+// foreground group and a change of it are two system calls, though: a job
+// that takes the terminal between them can lose it.
 func (t *Term) Run(cmd *exec.Cmd) error {
+	if t.old == nil {
+		return errInactive
+	}
+	// Suspend restores the settings: not over another job's.
+	if err := t.waitForeground(); err != nil {
+		return err
+	}
 	return t.Suspend(func() error { return t.runJob(cmd) })
 }
 
@@ -48,17 +57,30 @@ var runAfterStop func(pid int)
 
 func (t *Term) runJob(cmd *exec.Cmd) (err error) {
 	// The settings to come back to: a program that dies in raw mode must
-	// not leave them for the session to keep as its normal ones.
-	saved, err := term.GetState(t.in)
-	if err != nil {
-		return err
-	}
+	// not leave them for the session to keep as its normal ones. Another
+	// job may have taken the terminal while Suspend reset the screen, or
+	// while they were read: they are another job's settings then, so wait
+	// for the terminal and read them again.
 	self := unix.Getpgrp()
-	if _, err := t.foreground(); err == unix.ENOTTY {
-		// Not our controlling terminal: no jobs to manage.
-		return errors.Join(cmd.Run(), term.Restore(t.in, saved))
-	} else if err != nil {
-		return err
+	var saved *term.State
+	for {
+		if err := t.waitForeground(); err != nil {
+			return err
+		}
+		if saved, err = term.GetState(t.in); err != nil {
+			return err
+		}
+		fg, err := t.foreground()
+		if err == unix.ENOTTY {
+			// Not our controlling terminal: no jobs to manage.
+			return errors.Join(cmd.Run(), term.Restore(t.in, saved))
+		}
+		if err != nil {
+			return err
+		}
+		if fg == self {
+			break
+		}
 	}
 	child := 0 // the command's group, once it has one
 	defer func() {
@@ -82,7 +104,14 @@ func (t *Term) runJob(cmd *exec.Cmd) (err error) {
 		if err == unix.EINTR {
 			continue
 		}
-		if err != nil || (info.Code != cldStopped && info.Code != cldTrapped) {
+		if err != nil {
+			// ECHILD: something else reaped it, and cmd.Wait says so.
+			if err != unix.ECHILD {
+				errs = errors.Join(errs, err)
+			}
+			break
+		}
+		if info.Code != cldStopped && info.Code != cldTrapped {
 			break // it ended
 		}
 		if runAfterStop != nil {
@@ -92,8 +121,13 @@ func (t *Term) runJob(cmd *exec.Cmd) (err error) {
 		// was continued meanwhile, or has ended, there is nothing to
 		// clear, and the next look tells what it does now.
 		info = unix.Siginfo{}
-		if unix.Waitid(unix.P_PID, child, &info, unix.WSTOPPED|unix.WNOHANG, nil) != nil || info.Signo == 0 {
+		err = unix.Waitid(unix.P_PID, child, &info, unix.WSTOPPED|unix.WNOHANG, nil)
+		if err == unix.EINTR || err == unix.ECHILD || err == nil && info.Signo == 0 {
 			continue
+		}
+		if err != nil {
+			errs = errors.Join(errs, err)
+			break
 		}
 		errs = errors.Join(errs, t.stopWith(self, child, saved))
 	}
@@ -120,8 +154,8 @@ func (t *Term) stopWith(self, child int, saved *term.State) error {
 		errs = errors.Join(errs, term.Restore(t.in, saved))
 	}
 	errs = errors.Join(errs, stopSelf())
-	t.waitForeground() // fg: the shell has given the terminal back
-	if fg, err := t.foreground(); err != nil || fg != self {
+	// fg: the shell has given the terminal back.
+	if err := t.waitForeground(); err != nil {
 		errs = errors.Join(errs, err)
 	} else {
 		if live != nil {
@@ -151,17 +185,12 @@ func (t *Term) reclaim(self, child int, saved *term.State) error {
 			if err := t.giveTerminal(self); err != nil {
 				return err
 			}
-		} else {
-			t.waitForeground()
-			if fg, err := t.foreground(); err != nil || fg != self {
-				return errors.Join(err, errNotForeground)
-			}
+		} else if err := t.waitForeground(); err != nil {
+			return err
 		}
 	}
 	return term.Restore(t.in, saved)
 }
-
-var errNotForeground = errors.New("belgi: terminal is in use by another job")
 
 // foreground returns the terminal's foreground process group.
 func (t *Term) foreground() (int, error) {

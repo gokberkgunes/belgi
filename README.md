@@ -85,7 +85,9 @@ settings from before it, also after a crash and without a controlling
 terminal. It takes the terminal back only from the command's group or a
 group that has ended: if another live job has taken it, `Run` leaves
 that job the terminal and its settings, and waits, stopped, until `fg`
-gives the terminal back. Checking the foreground group and changing it
+gives the terminal back. The same holds before the command starts: while
+another job has the terminal, `Run` changes no settings and starts
+nothing. Checking the foreground group and changing it
 are two system calls, so a job that takes the terminal between them can
 still lose it.
 

@@ -145,14 +145,21 @@ func stopSelf() error {
 
 // waitForeground stops the process until its process group owns the
 // terminal. A shell's bg, or a bare kill -CONT, resumes a stopped job
-// without giving it the terminal; it must not take raw mode then.
-func (t *Term) waitForeground() {
+// without giving it the terminal; it must not take raw mode then. A
+// terminal that is not the controlling one (ENOTTY) has no jobs to wait
+// for.
+func (t *Term) waitForeground() error {
 	for {
-		owner, err := unix.IoctlGetInt(t.in, unix.TIOCGPGRP)
-		if err != nil || owner == unix.Getpgrp() {
-			return // not a controlling terminal, or ours
+		fg, err := t.foreground()
+		if err == unix.ENOTTY || err == nil && fg == unix.Getpgrp() {
+			return nil
 		}
-		stopSelf()
+		if err != nil {
+			return err
+		}
+		if err := stopSelf(); err != nil {
+			return err
+		}
 	}
 }
 

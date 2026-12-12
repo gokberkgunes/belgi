@@ -120,7 +120,9 @@ func OpenContext(ctx context.Context) (*Term, error) {
 }
 
 func (t *Term) enter() error {
-	t.waitForeground()
+	if err := t.waitForeground(); err != nil {
+		return err
+	}
 	old, err := term.MakeRaw(t.in)
 	if err != nil {
 		return err

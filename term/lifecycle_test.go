@@ -39,8 +39,11 @@ func TestMain(m *testing.M) {
 		helperThirdChild()
 	case "sibling":
 		helperSibling()
+		os.Exit(0)
 	case "runnoctty":
 		helperRunNoCtty(os.Getenv("BELGI_CMD"))
+	case "runlaunch":
+		helperRunLaunch(os.Getenv("BELGI_CASE"))
 	case "runvanish":
 		helperRunVanish()
 	case "contrace":

@@ -86,7 +86,12 @@ After `Draw` fails, the next `Draw` repaints the whole screen. Once a quit
 signal is pending, a `Draw` that would wait for a terminal that has
 stopped reading returns `ErrInterrupted`, so the program can close. When
 the terminal can't take any output at all, restoring its settings still
-works, but clearing the screen is best effort.
+works, but clearing the screen is best effort. A forced exit (the second
+quit signal) waits up to 200 ms for a frame being drawn, then writes its
+reset anyway, starting with CAN, which ends an escape sequence the frame
+left half written; on a terminal that ignores CAN, a stray character may
+remain. The same goes for the reset when another program is handed the
+terminal: a terminal that isn't reading doesn't stop the handoff.
 
 ## Input
 

@@ -242,3 +242,29 @@ func TestSecondQuitEndsStuckProgram(t *testing.T) {
 		t.Fatal("terminal not restored")
 	}
 }
+
+// R1: a frame that holds the draw lock past forceExit's wait, with half
+// an escape sequence already written. The reset still goes out, and CAN
+// comes right after the half sequence, so the terminal drops it rather
+// than read the reset as part of it.
+func TestForcedExitAfterHalfWrittenFrame(t *testing.T) {
+	r, w := pipePair(t)
+	tm := &Term{in: -1, outFD: w, orig: &term.State{}}
+	var code int
+	tm.exit = func(c int) { code = c }
+	unix.Write(w, []byte("\x1b[3")) // the draw stopped mid-sequence
+	tm.drawing.Lock()               // and still holds the lock
+	defer tm.drawing.Unlock()
+	start := time.Now()
+	tm.forceExit(unix.SIGTERM)
+	if d := time.Since(start); d < 200*time.Millisecond || d > time.Second {
+		t.Errorf("waited %v for the frame, want about 200 ms", d)
+	}
+	out := readAll(r)
+	if !strings.HasPrefix(out, "\x1b[3\x18\x1b[?2004l") || !strings.HasSuffix(out, "\x1b[?1049l") {
+		t.Fatalf("stream %q", out)
+	}
+	if code != 128+int(unix.SIGTERM) {
+		t.Fatalf("exit %d", code)
+	}
+}

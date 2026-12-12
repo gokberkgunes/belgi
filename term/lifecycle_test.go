@@ -33,6 +33,8 @@ func TestMain(m *testing.M) {
 		helperRunCrash()
 	case "ttou":
 		helperTTOU()
+	case "contrace":
+		helperContRace(os.Getenv("BELGI_DELAY"))
 	case "stall", "stall-stuck":
 		helperStall(os.Getenv("BELGI_HELPER") == "stall-stuck")
 	}

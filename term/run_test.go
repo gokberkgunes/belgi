@@ -158,3 +158,53 @@ func TestRunKeepsSIGTTOUSubscription(t *testing.T) {
 		t.Fatalf("helper exit %d (3: the subscription was lost)", code)
 	}
 }
+
+// helperContRace runs a child that stops itself while a sibling continues
+// it after delay: the continue may land before or after Run has taken in
+// the stop. Run must finish either way.
+func helperContRace(delay string) {
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	cmd := exec.Command("sh", "-c", "(sleep "+delay+"; kill -CONT $$) & kill -STOP $$; wait; exit 0")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
+	t.Close()
+	if err != nil {
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+// RECHECK-3, unconfirmed risk: Run sees a stop, then clears it with a
+// second wait, which doesn't block, so a continue from elsewhere in
+// between can't leave Run waiting on a stop that is gone. This test
+// covers a child stopped and then continued by another process, with the
+// test playing the shell (it continues the session whenever it stops, as
+// fg would). It can't force the continue into the microseconds between
+// the two waits: the old blocking wait passes it too.
+func TestRunStopContinuedFromElsewhere(t *testing.T) {
+	for _, delay := range []string{"0", "0.001", "0.002", "0.005", "0.01", "0.02"} {
+		sh, cmd, _ := startHelper(t, "contrace", "BELGI_DELAY="+delay)
+		pid := cmd.Process.Pid
+		done := false
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !done; {
+			var ws unix.WaitStatus
+			p, _ := unix.Wait4(pid, &ws, unix.WUNTRACED|unix.WNOHANG, nil)
+			switch {
+			case p == pid && ws.Stopped():
+				unix.Kill(pid, unix.SIGCONT) // fg
+			case p == pid:
+				if ws.ExitStatus() != 0 {
+					t.Fatalf("delay %s: helper exit %d", delay, ws.ExitStatus())
+				}
+				done = true
+			}
+			sh.expect("\x00never", 10*time.Millisecond)
+		}
+		if !done {
+			t.Fatalf("delay %s: Run did not finish", delay)
+		}
+	}
+}

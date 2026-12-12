@@ -33,6 +33,16 @@ func TestMain(m *testing.M) {
 		helperRunCrash()
 	case "ttou":
 		helperTTOU()
+	case "runthird":
+		helperRunThird()
+	case "thirdchild":
+		helperThirdChild()
+	case "sibling":
+		helperSibling()
+	case "runnoctty":
+		helperRunNoCtty(os.Getenv("BELGI_CMD"))
+	case "runvanish":
+		helperRunVanish()
 	case "contrace":
 		helperContRace(os.Getenv("BELGI_DELAY"))
 	case "stall", "stall-stuck":

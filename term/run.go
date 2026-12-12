@@ -28,32 +28,41 @@ const (
 // back; fg resumes both, and the command gets the terminal again. Quit
 // signals sent to this program, SIGTERM and SIGHUP, still count.
 //
-// Without job control (no controlling terminal), Run runs the command
-// as Suspend would.
+// Without job control (a terminal that is not this program's controlling
+// terminal), Run runs the command as Suspend would, and restores the
+// terminal's settings from before it once it ends.
+//
+// Run gives the terminal back only from the command's own process group
+// or from a group that no longer exists. If another live job has taken
+// the terminal meanwhile, Run leaves it that job, settings included, and
+// waits, stopped, until this program is in the foreground again (as after
+// fg). A check of the foreground group and a change of it are two system
+// calls, though: a job that takes the terminal between them can lose it.
 func (t *Term) Run(cmd *exec.Cmd) error {
 	return t.Suspend(func() error { return t.runJob(cmd) })
 }
 
+// runAfterStop, when set by a test, runs once a stop of the command has
+// been seen, before Run handles it.
+var runAfterStop func(pid int)
+
 func (t *Term) runJob(cmd *exec.Cmd) (err error) {
-	owner, err := unix.IoctlGetInt(t.in, unix.TIOCGPGRP)
-	if err != nil {
-		return cmd.Run() // no controlling terminal: no jobs to manage
-	}
 	// The settings to come back to: a program that dies in raw mode must
 	// not leave them for the session to keep as its normal ones.
 	saved, err := term.GetState(t.in)
 	if err != nil {
 		return err
 	}
-	// Whatever happens, even a launch that fails after the child took
-	// the terminal, the terminal goes back to whoever had it before (this
-	// program: Suspend runs only in the foreground), with the settings
-	// from before.
+	self := unix.Getpgrp()
+	if _, err := t.foreground(); err == unix.ENOTTY {
+		// Not our controlling terminal: no jobs to manage.
+		return errors.Join(cmd.Run(), term.Restore(t.in, saved))
+	} else if err != nil {
+		return err
+	}
+	child := 0 // the command's group, once it has one
 	defer func() {
-		if now, e := unix.IoctlGetInt(t.in, unix.TIOCGPGRP); e == nil && now != owner {
-			err = errors.Join(err, t.giveTerminal(owner))
-		}
-		err = errors.Join(err, term.Restore(t.in, saved))
+		err = errors.Join(err, t.reclaim(self, child, saved))
 	}()
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -62,40 +71,107 @@ func (t *Term) runJob(cmd *exec.Cmd) (err error) {
 	cmd.SysProcAttr.Setpgid, cmd.SysProcAttr.Pgid = true, 0
 	cmd.SysProcAttr.Foreground, cmd.SysProcAttr.Ctty = true, t.in
 	if err := cmd.Start(); err != nil {
-		return err
+		return err // reclaim takes the terminal back from a dead group
 	}
-	pid := cmd.Process.Pid
+	child = cmd.Process.Pid
+	var errs error
 	for {
 		// Look without reaping, so cmd.Wait can reap and finish up.
 		var info unix.Siginfo
-		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WSTOPPED|unix.WNOWAIT, nil)
+		err := unix.Waitid(unix.P_PID, child, &info, unix.WEXITED|unix.WSTOPPED|unix.WNOWAIT, nil)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil || (info.Code != cldStopped && info.Code != cldTrapped) {
 			break // it ended
 		}
+		if runAfterStop != nil {
+			runAfterStop(child)
+		}
 		// It stopped (ctrl-z). Clear that report without blocking: if it
-		// was continued meanwhile, there is nothing to clear, and the
-		// next look tells what it does now.
+		// was continued meanwhile, or has ended, there is nothing to
+		// clear, and the next look tells what it does now.
 		info = unix.Siginfo{}
-		if unix.Waitid(unix.P_PID, pid, &info, unix.WSTOPPED|unix.WNOHANG, nil) != nil || info.Signo == 0 {
+		if unix.Waitid(unix.P_PID, child, &info, unix.WSTOPPED|unix.WNOHANG, nil) != nil || info.Signo == 0 {
 			continue
 		}
-		// Stop with it, as one job to the shell: its settings are kept
-		// for fg, and the shell gets the ones from before.
-		live, _ := term.GetState(t.in)
-		t.giveTerminal(owner)
-		term.Restore(t.in, saved)
-		stopSelf()
-		t.waitForeground() // fg: the shell has given the terminal back
-		if live != nil {
-			term.Restore(t.in, live)
-		}
-		t.giveTerminal(pid)
-		unix.Kill(-pid, unix.SIGCONT) // if it is gone, the next look says so
+		errs = errors.Join(errs, t.stopWith(self, child, saved))
 	}
-	return cmd.Wait()
+	return errors.Join(cmd.Wait(), errs)
+}
+
+// stopWith stops this program along with the stopped command, as one job
+// to the shell, and continues the command once fg has resumed both. While
+// the terminal is the command's, its settings are kept for fg and the
+// shell gets the ones from before; a terminal another job has taken is
+// left alone. The command is continued even if a step fails, so that it
+// can't be left stopped.
+func (t *Term) stopWith(self, child int, saved *term.State) error {
+	var errs error
+	var live *term.State
+	if fg, err := t.foreground(); err != nil {
+		errs = err
+	} else if fg == self || fg == child || !groupAlive(fg) {
+		live, err = term.GetState(t.in)
+		errs = errors.Join(errs, err)
+		if fg != self {
+			errs = errors.Join(errs, t.giveTerminal(self))
+		}
+		errs = errors.Join(errs, term.Restore(t.in, saved))
+	}
+	errs = errors.Join(errs, stopSelf())
+	t.waitForeground() // fg: the shell has given the terminal back
+	if fg, err := t.foreground(); err != nil || fg != self {
+		errs = errors.Join(errs, err)
+	} else {
+		if live != nil {
+			errs = errors.Join(errs, term.Restore(t.in, live))
+		}
+		errs = errors.Join(errs, t.giveTerminal(child))
+	}
+	if err := unix.Kill(-child, unix.SIGCONT); err != nil && err != unix.ESRCH {
+		errs = errors.Join(errs, err) // ESRCH: it is gone, and the next look says so
+	}
+	return errs
+}
+
+// reclaim takes the terminal back once the command is done, or failed to
+// start (its process may have taken the terminal before it failed), and
+// restores the settings from before it. The terminal is taken back from
+// the command's group or from a group with no process left; from another
+// live job, it is not: Run waits for this program to get the terminal
+// back, and changes nothing before then.
+func (t *Term) reclaim(self, child int, saved *term.State) error {
+	fg, err := t.foreground()
+	if err != nil {
+		return err
+	}
+	if fg != self {
+		if fg == child || !groupAlive(fg) {
+			if err := t.giveTerminal(self); err != nil {
+				return err
+			}
+		} else {
+			t.waitForeground()
+			if fg, err := t.foreground(); err != nil || fg != self {
+				return errors.Join(err, errNotForeground)
+			}
+		}
+	}
+	return term.Restore(t.in, saved)
+}
+
+var errNotForeground = errors.New("belgi: terminal is in use by another job")
+
+// foreground returns the terminal's foreground process group.
+func (t *Term) foreground() (int, error) {
+	return unix.IoctlGetInt(t.in, unix.TIOCGPGRP)
+}
+
+// groupAlive reports whether a process group still has a process. A
+// group of someone else's processes (EPERM) is alive too.
+func groupAlive(pgrp int) bool {
+	return pgrp > 0 && unix.Kill(-pgrp, 0) != unix.ESRCH
 }
 
 // giveTerminal makes a process group the terminal's foreground. Doing so

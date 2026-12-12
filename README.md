@@ -80,7 +80,14 @@ shell does: ctrl-c and ctrl-\ reach the command alone, ctrl-z stops the
 command and this program together so the shell gets the terminal, and
 `fg` resumes both. SIGTERM and SIGHUP sent to this program still count as
 quits, and a forced exit then leaves the terminal alone, since the
-command owns it.
+command owns it. When the command ends, `Run` restores the terminal
+settings from before it, also after a crash and without a controlling
+terminal. It takes the terminal back only from the command's group or a
+group that has ended: if another live job has taken it, `Run` leaves
+that job the terminal and its settings, and waits, stopped, until `fg`
+gives the terminal back. Checking the foreground group and changing it
+are two system calls, so a job that takes the terminal between them can
+still lose it.
 
 `Suspend(fn)` is for anything else done while the terminal is handed
 back. It does the same for ctrl-z, and drops ctrl-c and ctrl-\ while fn

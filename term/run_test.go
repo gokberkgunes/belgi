@@ -18,6 +18,13 @@ import (
 // returns the pty, the helper, and the settings from before it started.
 func startHelper(t *testing.T, mode string, env ...string) (*shell, *exec.Cmd, *unix.Termios) {
 	t.Helper()
+	return startHelperCtty(t, true, mode, env...)
+}
+
+// startHelperCtty is startHelper, with the pty as the helper's
+// controlling terminal or not.
+func startHelperCtty(t *testing.T, ctty bool, mode string, env ...string) (*shell, *exec.Cmd, *unix.Termios) {
+	t.Helper()
 	master, slave := openPty(t)
 	before, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
 	if err != nil {
@@ -26,7 +33,7 @@ func startHelper(t *testing.T, mode string, env ...string) (*shell, *exec.Cmd, *
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
 	cmd.Env = append(append(os.Environ(), "BELGI_HELPER="+mode), env...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: ctty, Ctty: 0}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,5 +213,218 @@ func TestRunStopContinuedFromElsewhere(t *testing.T) {
 		if !done {
 			t.Fatalf("delay %s: Run did not finish", delay)
 		}
+	}
+}
+
+// helperRunThird runs a command that starts an independent job (a
+// sibling in a group of its own), which takes the terminal and changes
+// its settings. The command then exits, or with BELGI_STOP stops itself
+// first. The sibling gives the terminal back once told to.
+func helperRunThird() {
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "BELGI_HELPER=thirdchild", fmt.Sprintf("BELGI_OWNER=%d", unix.Getpgrp()))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
+	owner, _ := unix.IoctlGetInt(int(os.Stdin.Fd()), unix.TIOCGPGRP)
+	t.Close()
+	fmt.Printf("RUN-ERR=%v\n", err)
+	fmt.Printf("OWNER-OK=%v\n", owner == unix.Getpgrp())
+	os.Exit(0)
+}
+
+// helperThirdChild is the command helperRunThird runs.
+func helperThirdChild() {
+	dir := os.Getenv("BELGI_DIR")
+	sib := exec.Command(os.Args[0], "-test.run=^$")
+	sib.Env = append(os.Environ(), "BELGI_HELPER=sibling")
+	sib.Stdin, sib.Stdout, sib.Stderr = os.Stdin, os.Stdout, os.Stderr
+	sib.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := sib.Start(); err != nil {
+		os.Exit(7)
+	}
+	for !exists(filepath.Join(dir, "taken")) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if os.Getenv("BELGI_STOP") != "" {
+		unix.Kill(os.Getpid(), unix.SIGSTOP)
+	}
+	os.Exit(0)
+}
+
+// helperSibling takes the terminal, makes it raw, records its group and
+// settings, and gives the terminal back to BELGI_OWNER when told to.
+func helperSibling() {
+	dir := os.Getenv("BELGI_DIR")
+	signal.Ignore(unix.SIGTTOU) // taking the terminal from the background
+	if unix.IoctlSetPointerInt(0, unix.TIOCSPGRP, unix.Getpgrp()) != nil {
+		os.Exit(7)
+	}
+	tio, _ := unix.IoctlGetTermios(0, unix.TCGETS)
+	tio.Lflag &^= unix.ECHO | unix.ICANON
+	unix.IoctlSetTermios(0, unix.TCSETS, tio)
+	os.WriteFile(filepath.Join(dir, "taken.tmp"), []byte(fmt.Sprintf("%d %d", unix.Getpgrp(), tio.Lflag)), 0o600)
+	os.Rename(filepath.Join(dir, "taken.tmp"), filepath.Join(dir, "taken"))
+	for !exists(filepath.Join(dir, "giveback")) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	var owner int
+	fmt.Sscan(os.Getenv("BELGI_OWNER"), &owner)
+	unix.IoctlSetPointerInt(0, unix.TIOCSPGRP, owner)
+	unix.Kill(-owner, unix.SIGCONT) // as fg would
+	os.Exit(0)
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// RECHECK-4 A: an independent job that has taken the terminal while the
+// command ran keeps it, and its settings, when the command exits or
+// stops: Run waits, stopped, until the terminal is given back, then
+// resumes and finishes with the settings from before.
+func TestRunLeavesTerminalToAnotherJob(t *testing.T) {
+	for _, stop := range []string{"", "1"} {
+		dir := t.TempDir()
+		sh, cmd, before := startHelper(t, "runthird", "BELGI_DIR="+dir, "BELGI_STOP="+stop)
+		pid := cmd.Process.Pid
+		stopped := false
+		for end := time.Now().Add(5 * time.Second); !stopped; {
+			if time.Now().After(end) {
+				t.Fatalf("stop=%q: the session did not wait for the terminal: %q", stop, sh.out.String())
+			}
+			var ws unix.WaitStatus
+			if p, _ := unix.Wait4(pid, &ws, unix.WUNTRACED|unix.WNOHANG, nil); p == pid {
+				if !ws.Stopped() {
+					t.Fatalf("stop=%q: the session went on without the terminal (exit %d): %q", stop, ws.ExitStatus(), sh.out.String())
+				}
+				stopped = true
+			}
+			sh.expect("\x00never", 10*time.Millisecond)
+		}
+		taken, err := os.ReadFile(filepath.Join(dir, "taken"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sibling int
+		var lflag uint32
+		if n, _ := fmt.Sscan(string(taken), &sibling, &lflag); n != 2 || sibling <= 0 {
+			t.Fatalf("sibling record %q", taken)
+		}
+		fg, err := unix.IoctlGetInt(sh.fd, unix.TIOCGPGRP) // the master answers for the slave
+		if err != nil {
+			t.Fatal(err)
+		}
+		tio, err := unix.IoctlGetTermios(int(sh.slave.Fd()), unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fg != sibling {
+			t.Errorf("stop=%q: foreground %d, want the other job's %d", stop, fg, sibling)
+		}
+		if tio.Lflag != lflag {
+			t.Errorf("stop=%q: the other job's settings changed: lflag %#x, want %#x", stop, tio.Lflag, lflag)
+		}
+		os.WriteFile(filepath.Join(dir, "giveback"), nil, 0o600)
+		if code := waitHelper(t, sh, cmd); code != 0 {
+			t.Fatalf("stop=%q: helper exit %d: %q", stop, code, sh.out.String())
+		}
+		if out := sh.out.String(); !strings.Contains(out, "RUN-ERR=<nil>") || !strings.Contains(out, "OWNER-OK=true") {
+			t.Errorf("stop=%q: want Run to succeed with the terminal back: %q", stop, out)
+		}
+		after, err := unix.IoctlGetTermios(int(sh.slave.Fd()), unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *after != *before {
+			t.Errorf("stop=%q: settings after: lflag %#x, before: lflag %#x", stop, after.Lflag, before.Lflag)
+		}
+	}
+}
+
+// helperRunNoCtty runs BELGI_CMD on a terminal that is not the program's
+// controlling terminal.
+func helperRunNoCtty(command string) {
+	if _, err := unix.IoctlGetInt(0, unix.TIOCGPGRP); err != unix.ENOTTY {
+		os.Exit(5) // the test needs a terminal that is not controlling
+	}
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	cmd := exec.Command("sh", "-c", command)
+	if strings.HasPrefix(command, "/") {
+		cmd = exec.Command(command)
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
+	t.Close()
+	fmt.Printf("RUN-ERR=%v\n", err != nil)
+	os.Exit(0)
+}
+
+// RECHECK-4 B: without a controlling terminal, Run still restores the
+// settings from before the command, after a crash in raw mode, a
+// success and a failed launch.
+func TestRunRestoresSettingsWithoutControllingTerminal(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, c := range []struct{ command, err string }{
+		{"stty raw -echo; kill -KILL $$", "true"},
+		{"stty raw -echo; exit 0", "false"},
+		{missing, "true"},
+	} {
+		sh, cmd, before := startHelperCtty(t, false, "runnoctty", "BELGI_CMD="+c.command)
+		if code := waitHelper(t, sh, cmd); code != 0 {
+			t.Fatalf("%s: helper exit %d: %q", c.command, code, sh.out.String())
+		}
+		if out := sh.out.String(); !strings.Contains(out, "RUN-ERR="+c.err) {
+			t.Errorf("%s: want RUN-ERR=%s: %q", c.command, c.err, out)
+		}
+		after, err := unix.IoctlGetTermios(int(sh.slave.Fd()), unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *after != *before {
+			t.Errorf("%s: settings after: lflag %#x iflag %#x, before: lflag %#x iflag %#x", c.command, after.Lflag, after.Iflag, before.Lflag, before.Iflag)
+		}
+	}
+}
+
+// helperRunVanish runs a command that stops itself, and, once Run has
+// seen the stop, continues it and waits (without reaping) until it has
+// exited: the stop Run saw is gone before Run handles it.
+func helperRunVanish() {
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	runAfterStop = func(pid int) {
+		if unix.Kill(pid, unix.SIGCONT) != nil {
+			os.Exit(6)
+		}
+		var info unix.Siginfo
+		for unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
+		}
+	}
+	cmd := exec.Command("sh", "-c", "kill -STOP $$; exit 0")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
+	t.Close()
+	if err != nil {
+		os.Exit(3)
+	}
+	os.Exit(0)
+}
+
+// RECHECK-4 C: a stop that a continue and an exit have undone before Run
+// handles it must not stop the session. waitHelper fails on any stop.
+func TestRunStopThatVanished(t *testing.T) {
+	sh, cmd, _ := startHelper(t, "runvanish")
+	if code := waitHelper(t, sh, cmd); code != 0 {
+		t.Fatalf("helper exit %d: %q", code, sh.out.String())
 	}
 }

@@ -21,6 +21,10 @@ func TestMain(m *testing.M) {
 		helperOpen()
 	case "saturate":
 		helperSaturate()
+	case "suspend":
+		helperSuspend()
+	case "stop":
+		helperStop()
 	}
 	os.Exit(m.Run())
 }

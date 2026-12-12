@@ -62,12 +62,19 @@ func (t *Term) watch(signals <-chan os.Signal, done chan<- struct{}) {
 		case unix.SIGWINCH:
 			t.waker.wake(wakeResize)
 		case unix.SIGTSTP:
+			if t.handingOff.Load() {
+				stopSelf() // with the program Suspend runs, as the shell expects
+				continue
+			}
 			t.waker.wake(wakeStop)
 		default:
 			if t.closed.Load() {
 				continue // closing anyway; a stale signal must not exit
 			}
 			s := sig.(unix.Signal)
+			if t.handingOff.Load() && (s == unix.SIGINT || s == unix.SIGQUIT) {
+				continue // the keyboard's, for the program Suspend runs
+			}
 			if !t.quit.CompareAndSwap(0, int32(s)) {
 				t.forceExit(s)
 				continue
@@ -100,15 +107,31 @@ func (t *Term) forceExit(sig unix.Signal) {
 // Next reports EventResize so the application redraws. Bind it to the
 // "ctrl-z" key: a SIGTSTP from outside also arrives as that key.
 func (t *Term) Stop() error {
-	err := t.Suspend(func() error {
-		// Stop this thread directly, so that the process cannot resume
-		// raw mode on another thread before the stop takes effect.
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		return unix.Tgkill(unix.Getpid(), unix.Gettid(), unix.SIGSTOP)
-	})
+	err := t.Suspend(stopSelf)
 	if t.waker != nil {
 		t.waker.wake(wakeResize)
 	}
 	return err
+}
+
+// stopSelf stops the process until a SIGCONT. It stops this thread
+// directly, so that the process cannot resume raw mode on another thread
+// before the stop takes effect.
+func stopSelf() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return unix.Tgkill(unix.Getpid(), unix.Gettid(), unix.SIGSTOP)
+}
+
+// waitForeground stops the process until its process group owns the
+// terminal. A shell's bg, or a bare kill -CONT, resumes a stopped job
+// without giving it the terminal; it must not take raw mode then.
+func (t *Term) waitForeground() {
+	for {
+		owner, err := unix.IoctlGetInt(t.in, unix.TIOCGPGRP)
+		if err != nil || owner == unix.Getpgrp() {
+			return // not a controlling terminal, or ours
+		}
+		stopSelf()
+	}
 }

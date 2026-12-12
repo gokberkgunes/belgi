@@ -27,19 +27,20 @@ var ErrInterrupted = errors.New("belgi: interrupted by a quit signal")
 // Next return EventQuit, so the application can save and Close. A second
 // restores the terminal and exits with status 128 plus the signal number.
 type Term struct {
-	in, outFD int
-	ownsOut   bool
-	ctx       context.Context
-	out       *bufio.Writer
-	old       *term.State
-	orig      *term.State      // the terminal before Open, for forceExit
-	sigChans  []chan os.Signal // one per kind of signal; see watchSignals
-	waker     *waker
-	quit      atomic.Int32 // the first quit signal, 0 for none
-	cancel    context.CancelFunc
-	opening   atomic.Bool   // Open has not finished
-	watching  chan struct{} // closed when watch returns
-	exit      func(int)     // os.Exit; tests replace it
+	in, outFD  int
+	ownsOut    bool
+	ctx        context.Context
+	out        *bufio.Writer
+	old        *term.State
+	orig       *term.State      // the terminal before Open, for forceExit
+	sigChans   []chan os.Signal // one per kind of signal; see watchSignals
+	waker      *waker
+	quit       atomic.Int32 // the first quit signal, 0 for none
+	cancel     context.CancelFunc
+	opening    atomic.Bool   // Open has not finished
+	handingOff atomic.Bool   // Suspend has given the terminal away
+	watching   chan struct{} // closed when watch returns
+	exit       func(int)     // os.Exit; tests replace it
 
 	closing sync.Mutex  // held while restoring the terminal for good
 	closed  atomic.Bool // Close has begun: quit signals are ignored
@@ -115,6 +116,7 @@ func OpenContext(ctx context.Context) (*Term, error) {
 }
 
 func (t *Term) enter() error {
+	t.waitForeground()
 	old, err := term.MakeRaw(t.in)
 	if err != nil {
 		return err
@@ -197,6 +199,12 @@ func closeOwned(fd int, owned bool) error {
 
 // Suspend restores the terminal while fn runs, then resumes the session.
 // The next draw repaints the entire screen. fn must not use the session.
+//
+// While fn runs, keyboard signals belong to whatever program fn starts,
+// as with a program run from a shell. Ctrl-Z stops this process together
+// with it, so the shell gets the terminal back and fg resumes both.
+// Ctrl-C and Ctrl-\ reach the program only; the session ignores them.
+// SIGTERM and SIGHUP still count as quit signals.
 func (t *Term) Suspend(fn func() error) (err error) {
 	if t.old == nil {
 		return errInactive
@@ -204,9 +212,21 @@ func (t *Term) Suspend(fn func() error) (err error) {
 	if err := t.leave(); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, t.enter()) }()
+	t.handOff(true)
+	defer func() {
+		t.handOff(false)
+		err = errors.Join(err, t.enter())
+	}()
 	return fn()
 }
+
+// handOff gives the keyboard signals to another program, or takes them
+// back. While handed off, the watcher stops this process on SIGTSTP and
+// drops SIGINT and SIGQUIT. The signals stay caught rather than ignored
+// or reset: an ignored signal would stay ignored in the programs fn
+// starts, and Go's runtime doesn't restore SIGTSTP's default stop after
+// signal.Stop, so the stop has to be done by hand.
+func (t *Term) handOff(on bool) { t.handingOff.Store(on) }
 
 // Size returns the terminal width and height in cells. It updates when Next
 // returns EventResize and when a suspended session resumes.

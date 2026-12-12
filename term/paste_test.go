@@ -1,6 +1,8 @@
 package term
 
 import (
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -273,5 +275,89 @@ func TestDiscardKeepsPaste(t *testing.T) {
 		if got := events(t, tm, 100*time.Millisecond); !equal(got, c.want) {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
 		}
+	}
+}
+
+// RECHECK-3 3: the loss mark belongs to the paste that crossed the
+// handoff. Complete pastes before it were whole, and say so.
+func TestHandoffLossyPerPaste(t *testing.T) {
+	tm, _ := session(t)
+	tm.input = []byte(pasteOpener + "first" + pasteCloser + pasteOpener + "sec")
+	tm.interruptInput()
+	tm.input = append(tm.input, []byte("ond"+pasteCloser)...)
+	a, _ := tm.Next(time.Second)
+	b, _ := tm.Next(time.Second)
+	if a != (Event{Kind: EventPaste, Text: "first"}) || b != (Event{Kind: EventPaste, Text: "second", Lossy: true}) {
+		t.Fatalf("first=%+v second=%+v", a, b)
+	}
+	// Several complete pastes, then an open one, across two stops.
+	tm, _ = session(t)
+	tm.input = []byte("j" + pasteOpener + "a" + pasteCloser + "k" + pasteOpener + "b" + pasteCloser + pasteOpener + "c")
+	tm.interruptInput()
+	tm.input = append(tm.input, 'd')
+	tm.interruptInput()
+	tm.input = append(tm.input, []byte("e"+pasteCloser+"x")...)
+	want := []Event{{Kind: EventPaste, Text: "a"}, {Kind: EventPaste, Text: "b"},
+		{Kind: EventPaste, Text: "cde", Lossy: true}, key("x")}
+	if got := events(t, tm, 50*time.Millisecond); !equal(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+// RECHECK-3 4: DiscardInput works on a large paste in time and memory in
+// proportion to it, keeps at most the 64 KiB a paste holds, and still
+// delivers it capped and marked lossy, with the next key after it.
+func TestDiscardLargePasteScales(t *testing.T) {
+	alloc := map[int]uint64{}
+	for _, kib := range []int{256, 512, 1024, 2048} {
+		tm, w := session(t)
+		data := []byte(pasteOpener + strings.Repeat("a", kib<<10) + pasteCloser + "k")
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		done := make(chan error, 1)
+		go func() { _, err := unix.Write(w, data); done <- err }()
+		if err := tm.DiscardInput(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		alloc[kib] = after.TotalAlloc - before.TotalAlloc
+		if held := len(tm.input) + len(tm.paste); held > 64<<10+len(pasteCloser) {
+			t.Errorf("%d KiB: %d bytes held while discarding", kib, held)
+		}
+		ev, _ := tm.Next(time.Second)
+		if ev.Kind != EventPaste || len(ev.Text) != 64<<10 || !ev.Lossy {
+			t.Fatalf("%d KiB: got kind %v, %d bytes, lossy %v", kib, ev.Kind, len(ev.Text), ev.Lossy)
+		}
+		// The k came after the closer, during the discard: a key typed
+		// while stuck, so it is dropped. A key now still works.
+		unix.Write(w, []byte("x"))
+		if got := events(t, tm, 50*time.Millisecond); !equal(got, []Event{key("x")}) {
+			t.Fatalf("%d KiB: after the paste: %+v", kib, got)
+		}
+	}
+	// Doubling the paste must not quadruple the work: allow 3x per step.
+	for _, kib := range []int{512, 1024, 2048} {
+		if ratio := float64(alloc[kib]) / float64(max(alloc[kib/2], 1)); ratio > 3 {
+			t.Errorf("%d KiB allocated %.1fx what %d KiB did (%d vs %d bytes)", kib, ratio, kib/2, alloc[kib], alloc[kib/2])
+		}
+	}
+	if alloc[2048] > 32<<20 {
+		t.Errorf("a 2 MiB paste allocated %d MiB while discarding", alloc[2048]>>20)
+	}
+}
+
+// Completed pastes waiting to be reported are capped: past 16, the rest
+// are dropped, and the last one kept says something was lost.
+func TestReadyPastesBounded(t *testing.T) {
+	tm, _ := session(t)
+	tm.input = []byte(strings.Repeat(pasteOpener+"p"+pasteCloser, 20))
+	tm.interruptInput()
+	got := events(t, tm, 50*time.Millisecond)
+	if len(got) != 16 || got[14].Lossy || !got[15].Lossy {
+		t.Fatalf("got %d events, last two %+v", len(got), got[len(got)-2:])
 	}
 }

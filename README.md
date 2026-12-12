@@ -121,7 +121,11 @@ Keys read but not yet reported when another program takes the terminal
 stall, are dropped as stale, but paste text and markers among them are
 kept. So a paste survives a handoff or a discard, and none of its text
 becomes keys. A paste that is open across a handoff is marked `Lossy`,
-since the other program may have read part of it.
+since the other program may have read part of it; pastes that were
+already complete are not. Up to 16 pastes completed while keys are
+dropped wait for `Next`; past that, the rest are dropped and the last
+one kept is marked `Lossy`. Each paste is read once and holds at most
+64 KiB, however long it is.
 
 A start marker split over two writes is held as long as it takes: from
 its second byte (`\e[`) on, nothing is reported until the next byte says

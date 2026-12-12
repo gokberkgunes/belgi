@@ -63,9 +63,10 @@ type Term struct {
 	partialUntil time.Time
 	pasting      bool
 	paste        []byte
-	pasteLossy   bool   // part of the paste was dropped
-	held         bool   // a partial paste opener waits, past inputDelay, for its next byte
-	late         string // the rest of the opener, after a lone Escape timed out
+	pasteLossy   bool    // part of the paste was dropped
+	held         bool    // a partial paste opener waits, past inputDelay, for its next byte
+	ready        []Event // pastes completed while keys were dropped, for Next
+	late         string  // the rest of the opener, after a lone Escape timed out
 }
 
 // Open enters raw mode, switches to the alternate screen, and enables

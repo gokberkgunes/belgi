@@ -100,6 +100,11 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 
 		now := time.Now()
 		pause := time.Duration(-1) // no limit
+		if len(t.ready) > 0 {      // pastes completed during a handoff or discard
+			event := t.ready[0]
+			t.ready = t.ready[1:]
+			return event, nil
+		}
 	decoding:
 		for len(t.input) > 0 {
 			if t.pasting {
@@ -269,6 +274,7 @@ func (t *Term) resetInput() {
 	t.partialUntil = time.Time{}
 	t.held = false
 	t.late = ""
+	t.ready = nil
 }
 
 // interruptInput is called when another program gets the terminal. Keys
@@ -285,53 +291,64 @@ func (t *Term) interruptInput() {
 	}
 }
 
-// dropKeys drops the unread input except paste framing: the text and
-// markers of pastes, open or complete, a partial start marker at the
-// end, and the rest of a marker after a lone Escape that timed out. What
-// it keeps parses as before. Everything else is keys, and goes. It
-// reports whether a paste is left open, its closer not yet come.
+// maxReady is how many completed pastes dropKeys keeps for Next.
+const maxReady = 16
+
+// dropKeys drops the unread input except paste framing, in one pass:
+// pastes are parsed as they would be, each completed one goes to t.ready
+// with its own Lossy, and an open one goes on in t.paste (capped, like
+// any paste). Kept are only a partial start marker at the end, a partial
+// end marker, and the rest of a marker after a lone Escape that timed
+// out. Everything else is keys, and goes. It reports whether a paste is
+// left open, its closer not yet come.
 func (t *Term) dropKeys() (open bool) {
-	opener, closer := []byte(pasteOpener), []byte(pasteCloser)
-	in, pasting := t.input, t.pasting
-	var kept []byte
-	if !pasting && t.late != "" {
+	opener := []byte(pasteOpener)
+	if !t.pasting && t.late != "" {
 		switch {
-		case bytes.HasPrefix(in, []byte(t.late)): // the opener, completed
-			in, pasting, t.late = in[len(t.late):], true, ""
-			kept = append(kept, opener...)
-		case strings.HasPrefix(t.late, string(in)): // it may still be coming
+		case bytes.HasPrefix(t.input, []byte(t.late)): // the opener, completed
+			t.input, t.pasting, t.late = t.input[len(t.late):], true, ""
+		case strings.HasPrefix(t.late, string(t.input)): // it may still be coming
 			return false
 		default:
 			t.late = ""
 		}
 	}
-	for len(in) > 0 {
-		if pasting {
-			i := bytes.Index(in, closer)
-			if i < 0 {
-				kept = append(kept, in...) // the paste goes on past what has come
-				break
+	for len(t.input) > 0 {
+		if t.pasting {
+			event := t.readPaste() // moves the text out of t.input
+			if event.Kind == 0 {
+				break // the paste goes on past what has come
 			}
-			kept = append(kept, in[:i+len(closer)]...)
-			in, pasting = in[i+len(closer):], false
+			t.addReady(event)
 			continue
 		}
-		i := bytes.Index(in, opener)
+		i := bytes.Index(t.input, opener)
 		if i < 0 {
 			// Keys, but the end may be the start of a marker.
-			for n := min(len(in), len(opener)-1); n > 0; n-- {
-				if bytes.HasSuffix(in, opener[:n]) {
-					kept = append(kept, in[len(in)-n:]...)
+			keep := 0
+			for n := min(len(t.input), len(opener)-1); n > 0; n-- {
+				if bytes.HasSuffix(t.input, opener[:n]) {
+					keep = n
 					break
 				}
 			}
+			t.input = t.input[len(t.input)-keep:]
 			break
 		}
-		kept = append(kept, opener...)
-		in, pasting = in[i+len(opener):], true
+		t.input, t.pasting = t.input[i+len(opener):], true
 	}
-	t.input, t.held = kept, false
-	return pasting
+	t.held = false
+	return t.pasting
+}
+
+// addReady queues a completed paste for Next. Past maxReady, it is
+// dropped, and the last one kept is marked lossy: pastes were lost.
+func (t *Term) addReady(event Event) {
+	if len(t.ready) >= maxReady {
+		t.ready[len(t.ready)-1].Lossy = true
+		return
+	}
+	t.ready = append(t.ready, event)
 }
 
 // endPaste ends the paste with what has arrived.

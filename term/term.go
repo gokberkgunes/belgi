@@ -237,7 +237,9 @@ func closeOwned(fd int, owned bool) error {
 // as with a program run from a shell. Ctrl-Z stops this process together
 // with it, so the shell gets the terminal back and fg resumes both.
 // Ctrl-C and Ctrl-\ reach the program only; the session ignores them.
-// SIGTERM and SIGHUP still count as quit signals.
+// SIGTERM and SIGHUP still count as quit signals. A program fn starts
+// shares this process group, though, so a ctrl-c that ends it just as fn
+// returns can still be counted as a quit: to run a command, use Run.
 func (t *Term) Suspend(fn func() error) (err error) {
 	if t.old == nil {
 		return errInactive

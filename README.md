@@ -74,11 +74,19 @@ Once `Close` begins, quit signals are ignored. Unix merges signals of one
 kind that arrive close together, so count on a first and a second quit,
 not on the exact number.
 
-While `Suspend` runs another program, the keyboard's signals are that
-program's, as in a shell: ctrl-z stops both, and ctrl-c and ctrl-\ reach
-only the other program. SIGTERM and SIGHUP still count as quits, and a
-forced exit then leaves the terminal alone, since the other program
-owns it.
+To run another program on the terminal, such as an editor, use
+`screen.Run(cmd)`. It runs the command as its own foreground job, as a
+shell does: ctrl-c and ctrl-\ reach the command alone, ctrl-z stops the
+command and this program together so the shell gets the terminal, and
+`fg` resumes both. SIGTERM and SIGHUP sent to this program still count as
+quits, and a forced exit then leaves the terminal alone, since the
+command owns it.
+
+`Suspend(fn)` is for anything else done while the terminal is handed
+back. It does the same for ctrl-z, and drops ctrl-c and ctrl-\ while fn
+runs, but a program fn starts shares this program's process group. A
+ctrl-c that kills it just as fn returns can then still be counted as a
+quit. `Run` doesn't have that race.
 
 ## Output errors
 

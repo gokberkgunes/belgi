@@ -13,18 +13,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// helperSuspend opens a session, hands the terminal to a child that says
+// helperSuspend opens a session, runs a child with Run that says
 // CHILD-UP and sleeps, then reports whether a quit arrived afterwards.
 func helperSuspend() {
 	t, err := Open()
 	if err != nil {
 		os.Exit(4)
 	}
-	err = t.Suspend(func() error {
-		cmd := exec.Command("sh", "-c", "echo CHILD-UP; exec sleep 30")
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		return cmd.Run()
-	})
+	cmd := exec.Command("sh", "-c", "echo CHILD-UP; exec sleep 30")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
 	ev, _ := t.Next(1500 * time.Millisecond)
 	t.Close()
 	if ev.Kind == EventQuit {
@@ -94,10 +92,10 @@ func (s *shell) expect(text string, wait time.Duration) bool {
 	}
 }
 
-// M1: Ctrl-Z while another program has the terminal stops both, and the
-// shell gets the terminal back; fg resumes them. Ctrl-C then ends only
-// the program: the session doesn't quit.
-func TestJobControlDuringSuspend(t *testing.T) {
+// M1 and RECHECK-2 D: Ctrl-Z while a program run with Run has the
+// terminal stops both, and the shell gets the terminal back; fg resumes
+// them. Ctrl-C then ends only the program: the session doesn't quit.
+func TestJobControlDuringRun(t *testing.T) {
 	sh := startShell(t)
 	sh.send(fmt.Sprintf("BELGI_HELPER=suspend %s -test.run='^$'\n", os.Args[0]))
 	if !sh.expect("CHILD-UP", 5*time.Second) {
@@ -249,4 +247,63 @@ func TestStopWithOutputPaused(t *testing.T) {
 	if !ok || ws.ExitStatus() != 0 {
 		t.Fatalf("after resuming, q did not end the session cleanly: %v (exited %v)", ws, ok)
 	}
+}
+
+// helperRun says its process group, then runs a child with Run that says
+// its own group and the terminal's foreground group, and sleeps. After
+// the child ends, it reports whether a quit arrived.
+func helperRun() {
+	fmt.Printf("HELPER-PGRP=%d\n", unix.Getpgrp())
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	cmd := exec.Command("sh", "-c", `read -r s < /proc/$$/stat; echo "STAT ${s#*) }"; exec sleep 30`)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = t.Run(cmd)
+	ev, _ := t.Next(1500 * time.Millisecond)
+	t.Close()
+	if ev.Kind == EventQuit {
+		fmt.Println("HELPER-QUIT")
+		os.Exit(7)
+	}
+	fmt.Printf("HELPER-ALIVE child=%v\n", err)
+	os.Exit(0)
+}
+
+// RECHECK-2 D, deterministic: under Run, the child owns the terminal in a
+// process group of its own, so the SIGINT the terminal sends on ctrl-c
+// goes to the child's group only, and the session can't take it for a
+// quit, however late its watcher runs.
+func TestRunKeepsKeyboardSignalsFromTheSession(t *testing.T) {
+	master, slave := openPty(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "BELGI_HELPER=run")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	sh := &shell{t: t, master: master, slave: slave, fd: int(master.Fd())}
+	if !sh.expect("HELPER-PGRP=", 5*time.Second) || !sh.expect("\n", time.Second) {
+		t.Fatal("no helper group")
+	}
+	var helperPgrp int
+	fmt.Sscan(sh.skipped, &helperPgrp)
+	if !sh.expect("STAT ", 5*time.Second) || !sh.expect("\n", time.Second) {
+		t.Fatal("the child did not report")
+	}
+	// After "pid (comm) ": state ppid pgrp session tty tpgid ...
+	var state string
+	var ppid, pgrp, session, tty, tpgid int
+	fmt.Sscan(sh.skipped, &state, &ppid, &pgrp, &session, &tty, &tpgid)
+	if pgrp != tpgid || pgrp == helperPgrp || helperPgrp == 0 {
+		t.Fatalf("child group %d, terminal's %d, session's %d: the child should own the terminal alone", pgrp, tpgid, helperPgrp)
+	}
+	unix.Kill(-tpgid, unix.SIGINT) // what the terminal does on ctrl-c
+	if !sh.expect("HELPER-ALIVE", 5*time.Second) {
+		t.Fatalf("the session took the child's ctrl-c: %q", sh.out.String())
+	}
+	cmd.Wait()
 }

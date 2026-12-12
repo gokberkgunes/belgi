@@ -63,10 +63,9 @@ type Term struct {
 	partialUntil time.Time
 	pasting      bool
 	paste        []byte
-	pasteLossy   bool      // part of the paste was dropped
-	pasteLast    time.Time // when the paste last got bytes
-	late         string    // the rest of a paste delimiter whose start timed out
-	lateUntil    time.Time // how long late is looked for
+	pasteLossy   bool   // part of the paste was dropped
+	held         bool   // a partial paste opener waits, past inputDelay, for its next byte
+	late         string // the rest of the opener, after a lone Escape timed out
 }
 
 // Open enters raw mode, switches to the alternate screen, and enables
@@ -132,9 +131,6 @@ func (t *Term) enter() error {
 	t.refreshSize()
 	t.prev = nil
 	t.cursorShown = false
-	if t.pasting { // time spent away doesn't count against the paste
-		t.pasteLast = time.Now()
-	}
 	return nil
 }
 

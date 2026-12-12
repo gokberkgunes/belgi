@@ -90,13 +90,25 @@ works, but clearing the screen is best effort.
 
 ## Input
 
-Bytes that are not UTF-8 arrive as `EventInvalid`, not as characters, so
-they can't silently change what is typed; a valid U+FFFD is an ordinary
-key. A paste arrives whole as `EventPaste`, even when the terminal splits
-its markers over a slow link or a handoff interrupts it, so pasted text is
-never taken for keys. `Lossy` marks a paste that lost something: bytes
-that were not UTF-8, text past 64 KiB, a paste interrupted by a handoff,
-or one whose end marker never came (it ends after a quiet second).
+Typed bytes that are not text arrive as `EventInvalid`, not as
+characters, so they can't silently change what is typed: bytes that are
+not UTF-8, NUL and C1 controls. A valid U+FFFD is an ordinary key.
+
+A paste arrives whole as one `EventPaste`, and nothing in it is ever
+taken for keys. Once its start marker has come, everything up to its end
+marker is the paste, however slow the link and even if another program
+takes the terminal meanwhile. `Lossy` marks a paste that lost something:
+bytes that were not UTF-8, text past 64 KiB, or a handoff in the middle.
+A terminal that never sends the end marker leaves the program waiting,
+with typed keys going into the paste; quit signals still end it. That is
+the price of never running pasted text as commands.
+
+A start marker split over two writes is held as long as it takes: from
+its second byte (`\e[`) on, nothing is reported until the next byte says
+whether it is a paste. Alt+[ therefore comes out only with the next key.
+A lone Escape can't be told from the Esc key, so it comes after 35 ms;
+if the rest of a start marker follows it, at any delay, the rest still
+starts a paste, so its text doesn't run as keys.
 `Editor.Paste` reports whether the text went in unchanged, so a passphrase
 prompt can refuse anything else.
 

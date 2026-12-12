@@ -27,6 +27,12 @@ func TestMain(m *testing.M) {
 		helperStop()
 	case "run":
 		helperRun()
+	case "runfail":
+		helperRunFail(os.Getenv("BELGI_CMD"))
+	case "runcrash":
+		helperRunCrash()
+	case "ttou":
+		helperTTOU()
 	case "stall", "stall-stuck":
 		helperStall(os.Getenv("BELGI_HELPER") == "stall-stuck")
 	}

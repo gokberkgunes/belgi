@@ -1,11 +1,13 @@
 package term
 
 import (
+	"errors"
 	"os/exec"
-	"os/signal"
+	"runtime"
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 )
 
 // Linux's codes for why a child changed state (si_code in waitid).
@@ -32,10 +34,27 @@ func (t *Term) Run(cmd *exec.Cmd) error {
 	return t.Suspend(func() error { return t.runJob(cmd) })
 }
 
-func (t *Term) runJob(cmd *exec.Cmd) error {
-	if _, err := unix.IoctlGetInt(t.in, unix.TIOCGPGRP); err != nil {
+func (t *Term) runJob(cmd *exec.Cmd) (err error) {
+	owner, err := unix.IoctlGetInt(t.in, unix.TIOCGPGRP)
+	if err != nil {
 		return cmd.Run() // no controlling terminal: no jobs to manage
 	}
+	// The settings to come back to: a program that dies in raw mode must
+	// not leave them for the session to keep as its normal ones.
+	saved, err := term.GetState(t.in)
+	if err != nil {
+		return err
+	}
+	// Whatever happens, even a launch that fails after the child took
+	// the terminal, the terminal goes back to whoever had it before (this
+	// program: Suspend runs only in the foreground), with the settings
+	// from before.
+	defer func() {
+		if now, e := unix.IoctlGetInt(t.in, unix.TIOCGPGRP); e == nil && now != owner {
+			err = errors.Join(err, t.giveTerminal(owner))
+		}
+		err = errors.Join(err, term.Restore(t.in, saved))
+	}()
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -45,7 +64,6 @@ func (t *Term) runJob(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	defer t.takeTerminal()
 	pid := cmd.Process.Pid
 	for {
 		// Look without reaping, so cmd.Wait can reap and finish up.
@@ -57,30 +75,42 @@ func (t *Term) runJob(cmd *exec.Cmd) error {
 		if err != nil || (info.Code != cldStopped && info.Code != cldTrapped) {
 			break // it ended
 		}
-		// It stopped (ctrl-z). Clear that report, so it isn't seen
-		// twice, then stop with it, as one job to the shell.
-		unix.Waitid(unix.P_PID, pid, &info, unix.WSTOPPED, nil)
-		t.takeTerminal()
+		// It stopped (ctrl-z). Clear that report without blocking: if it
+		// was continued meanwhile, there is nothing to clear, and the
+		// next look tells what it does now.
+		info = unix.Siginfo{}
+		if unix.Waitid(unix.P_PID, pid, &info, unix.WSTOPPED|unix.WNOHANG, nil) != nil || info.Signo == 0 {
+			continue
+		}
+		// Stop with it, as one job to the shell: its settings are kept
+		// for fg, and the shell gets the ones from before.
+		live, _ := term.GetState(t.in)
+		t.giveTerminal(owner)
+		term.Restore(t.in, saved)
 		stopSelf()
 		t.waitForeground() // fg: the shell has given the terminal back
+		if live != nil {
+			term.Restore(t.in, live)
+		}
 		t.giveTerminal(pid)
-		unix.Kill(-pid, unix.SIGCONT)
+		unix.Kill(-pid, unix.SIGCONT) // if it is gone, the next look says so
 	}
 	return cmd.Wait()
 }
 
-// takeTerminal makes this program's process group the terminal's
-// foreground again, after a job of its own had it.
-func (t *Term) takeTerminal() { t.giveTerminal(unix.Getpgrp()) }
-
 // giveTerminal makes a process group the terminal's foreground. Doing so
 // from the background raises SIGTTOU, which would stop this program, so
-// it is ignored for the call.
-func (t *Term) giveTerminal(pgrp int) {
-	ignored := signal.Ignored(unix.SIGTTOU)
-	signal.Ignore(unix.SIGTTOU)
-	unix.IoctlSetPointerInt(t.in, unix.TIOCSPGRP, pgrp)
-	if !ignored {
-		signal.Reset(unix.SIGTTOU)
+// SIGTTOU is blocked on this thread only, for the call: the program's
+// own handling of it, if any, is not touched.
+func (t *Term) giveTerminal(pgrp int) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var block, old unix.Sigset_t
+	n := uint(unix.SIGTTOU) - 1
+	block.Val[n/64] |= 1 << (n % 64)
+	if err := unix.PthreadSigmask(unix.SIG_BLOCK, &block, &old); err != nil {
+		return err
 	}
+	err := unix.IoctlSetPointerInt(t.in, unix.TIOCSPGRP, pgrp)
+	return errors.Join(err, unix.PthreadSigmask(unix.SIG_SETMASK, &old, nil))
 }

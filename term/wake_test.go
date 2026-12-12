@@ -225,3 +225,33 @@ func TestResizeRepaints(t *testing.T) {
 		t.Fatalf("both together give one event, got another: %+v", ev)
 	}
 }
+
+// Wake reasons that are pending together come one per Next: a quit
+// first, then ctrl-z, a resize, and a wake last, so nothing delays a quit.
+func TestPendingOrder(t *testing.T) {
+	tm, _ := session(t)
+	tm.quit.Store(int32(unix.SIGTERM))
+	tm.waker.wake(wakeCall | wakeResize | wakeStop | wakeQuit)
+	for _, want := range []Event{{Kind: EventQuit, Text: "SIGTERM"}, key("ctrl-z"), {Kind: EventResize}, {Kind: EventWake}} {
+		if ev, err := tm.Next(time.Second); err != nil || ev.Kind != want.Kind || ev.Text != want.Text {
+			t.Fatalf("got %+v (%v), want %+v", ev, err, want)
+		}
+	}
+	if ev, _ := tm.Next(10 * time.Millisecond); ev.Kind != EventTimeout {
+		t.Fatalf("extra event %+v", ev)
+	}
+}
+
+// stopSignals returns only after the watchers have finished, so a signal
+// already received is handled before Close goes on, never after it.
+func TestStopSignalsWaitsForWatchers(t *testing.T) {
+	tm, _ := session(t)
+	c := make(chan os.Signal, 1)
+	c <- unix.SIGWINCH
+	tm.sigChans = []chan os.Signal{c}
+	tm.watchers.Go(func() { tm.watch(c) })
+	tm.stopSignals()
+	if !tm.waker.take(wakeResize) {
+		t.Fatal("stopSignals returned before its watcher handled the signal")
+	}
+}

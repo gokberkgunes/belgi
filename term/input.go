@@ -50,6 +50,16 @@ const (
 	// Wait briefly for an escape sequence or UTF-8 character split across
 	// reads before interpreting standalone Escape or incomplete input.
 	inputDelay = 35 * time.Millisecond
+	// A paste opener or closer can still be split by a longer delay, as
+	// over a slow link. After its start timed out, the rest is recognized
+	// for this long, so pasted text is not run as keys.
+	lateDelimiter = 2 * time.Second
+	// A paste that gets no bytes for this long ends as a lossy paste, in
+	// case its closer was lost, so it can't swallow every later key.
+	pasteQuiet = time.Second
+
+	pasteOpener = "\x1b[200~"
+	pasteCloser = "\x1b[201~"
 )
 
 // Next waits for input. A positive wait limits how long it blocks, after
@@ -90,12 +100,47 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 
 		now := time.Now()
 		pause := time.Duration(-1) // no limit
+		if t.pasting {
+			// A paste that went quiet ends, lossy: its closer was lost.
+			if quiet := t.pasteLast.Add(pasteQuiet); !now.Before(quiet) {
+				if event := t.readPaste(); event.Kind != 0 {
+					return event, nil
+				}
+				return t.endPaste(true), nil
+			} else {
+				pause = quiet.Sub(now)
+			}
+		}
+	decoding:
 		for len(t.input) > 0 {
 			if t.pasting {
 				if event := t.readPaste(); event.Kind != 0 {
 					return event, nil
 				}
 				break
+			}
+			if t.late != "" {
+				switch {
+				case !now.Before(t.lateUntil):
+					t.late = ""
+				case bytes.HasPrefix(t.input, []byte(t.late)):
+					// The rest of a delimiter whose start timed out.
+					t.input = t.input[len(t.late):]
+					if t.late == pasteOpener[len(pasteOpener)-len(t.late):] {
+						t.startPaste(now)
+						pause = pasteQuiet
+					}
+					t.late = ""
+					continue
+				case bytes.HasPrefix([]byte(t.late), t.input):
+					// It may still be arriving: wait, but no longer.
+					if until := t.lateUntil.Sub(now); pause < 0 || until < pause {
+						pause = until
+					}
+					break decoding
+				default:
+					t.late = ""
+				}
 			}
 			expired := !t.partialUntil.IsZero() && !now.Before(t.partialUntil)
 			event, used := decode(t.input, expired)
@@ -106,10 +151,15 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 				pause = t.partialUntil.Sub(now)
 				break
 			}
+			if expired && event == key("esc") && strings.HasPrefix(pasteOpener, string(t.input[:used])) {
+				// It may be the start of a paste opener, sent apart.
+				t.late, t.lateUntil = pasteOpener[used:], now.Add(lateDelimiter)
+			}
 			t.input = t.input[used:]
 			t.partialUntil = time.Time{}
 			if event.Kind == pasteStart {
-				t.pasting = true
+				t.startPaste(now)
+				pause = pasteQuiet
 				continue
 			}
 			if event.Kind == EventCellSize {
@@ -161,6 +211,9 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 			return Event{}, io.EOF
 		default:
 			t.input = append(t.input, buf[:n]...)
+			if t.pasting {
+				t.pasteLast = time.Now()
+			}
 		}
 	}
 }
@@ -203,10 +256,45 @@ func (t *Term) resetInput() {
 	t.paste = nil
 	t.pasteLossy = false
 	t.partialUntil = time.Time{}
+	t.late = ""
+}
+
+// interruptInput is called when another program gets the terminal. Keys
+// half read are dropped, but a paste in progress stays a paste, so its
+// rest is not taken as keys when the session resumes. Part of it may go
+// to the other program, so it ends lossy.
+func (t *Term) interruptInput() {
+	if !t.pasting {
+		t.resetInput()
+		return
+	}
+	t.pasteLossy = true
+	t.partialUntil = time.Time{}
+	t.late = ""
+}
+
+func (t *Term) startPaste(now time.Time) {
+	t.pasting, t.pasteLast = true, now
+}
+
+// endPaste ends the paste with what has arrived. lossy says its closer
+// was lost; any start of the closer still buffered is dropped, and the
+// rest of it is recognized if it comes late.
+func (t *Term) endPaste(lossy bool) Event {
+	if lossy && len(t.input) > 0 && strings.HasPrefix(pasteCloser, string(t.input)) {
+		t.late, t.lateUntil = pasteCloser[len(t.input):], time.Now().Add(lateDelimiter)
+		t.input = t.input[:0]
+	}
+	text, lost := string(t.paste), t.pasteLossy || lossy
+	if !utf8.ValidString(text) {
+		text, lost = strings.ToValidUTF8(text, ""), true
+	}
+	t.paste, t.pasting, t.pasteLossy = nil, false, false
+	return Event{Kind: EventPaste, Text: text, Lossy: lost}
 }
 
 func (t *Term) readPaste() Event {
-	end := []byte("\x1b[201~")
+	end := []byte(pasteCloser)
 	n := bytes.Index(t.input, end)
 	if n < 0 {
 		// Retain a partial delimiter for the next read.
@@ -221,12 +309,7 @@ func (t *Term) readPaste() Event {
 	}
 	t.appendPaste(t.input[:n])
 	t.input = t.input[n+len(end):]
-	text, lossy := string(t.paste), t.pasteLossy
-	if !utf8.ValidString(text) {
-		text, lossy = strings.ToValidUTF8(text, ""), true
-	}
-	t.paste, t.pasting, t.pasteLossy = nil, false, false
-	return Event{Kind: EventPaste, Text: text, Lossy: lossy}
+	return t.endPaste(false)
 }
 
 func (t *Term) appendPaste(b []byte) {

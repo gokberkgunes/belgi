@@ -52,7 +52,10 @@ type Term struct {
 	partialUntil time.Time
 	pasting      bool
 	paste        []byte
-	pasteLossy   bool // part of the paste was dropped
+	pasteLossy   bool      // part of the paste was dropped
+	pasteLast    time.Time // when the paste last got bytes
+	late         string    // the rest of a paste delimiter whose start timed out
+	lateUntil    time.Time // how long late is looked for
 }
 
 // Open enters raw mode, switches to the alternate screen, and enables
@@ -100,6 +103,9 @@ func (t *Term) enter() error {
 	t.refreshSize()
 	t.prev = nil
 	t.cursorShown = false
+	if t.pasting { // time spent away doesn't count against the paste
+		t.pasteLast = time.Now()
+	}
 	return nil
 }
 
@@ -117,7 +123,7 @@ func (t *Term) leave() error {
 	}
 	old := t.old
 	t.old = nil
-	t.resetInput()
+	t.interruptInput()
 	restoreErr := term.Restore(t.in, old)
 	// A canceled or blocked frame must not delay restoring the TTY.
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)

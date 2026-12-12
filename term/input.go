@@ -211,22 +211,20 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 	}
 }
 
-// DiscardInput clears partial input and drops terminal input until 100 ms
-// pass without any new bytes. Use it after terminal output has stalled.
+// DiscardInput drops what was typed while the program was stuck: it reads
+// and drops terminal input until 100 ms pass without any new bytes. Use
+// it after terminal output has stalled. Pastes are not broken: paste text
+// and the markers around it are kept, so a paste still arrives whole, and
+// none of it is taken for keys.
 func (t *Term) DiscardInput() error {
 	if t.old == nil {
 		return errInactive
 	}
-	t.resetInput()
+	t.partialUntil = time.Time{}
 	fds := []unix.PollFd{{Fd: int32(t.in), Events: unix.POLLIN}}
+	var buf [4096]byte
 	for {
-		if err := t.ctx.Err(); err != nil {
-			return err
-		}
-		if err := unix.IoctlSetInt(t.in, unix.TCFLSH, unix.TCIFLUSH); err != nil {
-			if err == unix.EINTR {
-				continue
-			}
+		if err := t.ctxErr(); err != nil {
 			return err
 		}
 		n, err := unix.Poll(fds, 100)
@@ -236,11 +234,31 @@ func (t *Term) DiscardInput() error {
 		case err != nil:
 			return err
 		case n == 0:
-			return t.ctx.Err()
-		case fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0:
+			t.dropKeys()
+			return t.ctxErr()
+		case fds[0].Revents&unix.POLLIN == 0:
 			return io.EOF
 		}
+		n, err = unix.Read(t.in, buf[:])
+		switch {
+		case err == unix.EINTR || err == unix.EAGAIN:
+		case err != nil:
+			return err
+		case n == 0:
+			return io.EOF
+		default:
+			t.input = append(t.input, buf[:n]...)
+			t.dropKeys() // keeps only paste framing, so this stays small
+		}
 	}
+}
+
+// ctxErr is the session context's error, if it has one.
+func (t *Term) ctxErr() error {
+	if t.ctx == nil {
+		return nil
+	}
+	return t.ctx.Err()
 }
 
 func (t *Term) resetInput() {
@@ -253,21 +271,67 @@ func (t *Term) resetInput() {
 	t.late = ""
 }
 
-// interruptInput is called when another program gets the terminal. A
-// paste in progress stays a paste, so its rest is not taken as keys when
-// the session resumes; part of it may go to the other program, so it ends
-// lossy. A partial paste opener is kept too, so its rest still starts a
-// paste. Other keys half read are dropped.
+// interruptInput is called when another program gets the terminal. Keys
+// read but not yet reported are dropped, as stale; a handoff can come
+// while they wait, since the key that starts it (ctrl-z) is decoded
+// first. But paste framing among them is kept, so a paste's rest is not
+// taken as keys when the session resumes: see dropKeys. A paste open
+// across the handoff ends lossy, since the other program may have read
+// part of it.
 func (t *Term) interruptInput() {
 	t.partialUntil = time.Time{}
-	switch {
-	case t.pasting:
+	if t.dropKeys() {
 		t.pasteLossy = true
-	case len(t.input) > 0 && len(t.input) < len(pasteOpener) && strings.HasPrefix(pasteOpener, string(t.input)):
-	case t.late != "" && len(t.input) == 0:
-	default:
-		t.resetInput()
 	}
+}
+
+// dropKeys drops the unread input except paste framing: the text and
+// markers of pastes, open or complete, a partial start marker at the
+// end, and the rest of a marker after a lone Escape that timed out. What
+// it keeps parses as before. Everything else is keys, and goes. It
+// reports whether a paste is left open, its closer not yet come.
+func (t *Term) dropKeys() (open bool) {
+	opener, closer := []byte(pasteOpener), []byte(pasteCloser)
+	in, pasting := t.input, t.pasting
+	var kept []byte
+	if !pasting && t.late != "" {
+		switch {
+		case bytes.HasPrefix(in, []byte(t.late)): // the opener, completed
+			in, pasting, t.late = in[len(t.late):], true, ""
+			kept = append(kept, opener...)
+		case strings.HasPrefix(t.late, string(in)): // it may still be coming
+			return false
+		default:
+			t.late = ""
+		}
+	}
+	for len(in) > 0 {
+		if pasting {
+			i := bytes.Index(in, closer)
+			if i < 0 {
+				kept = append(kept, in...) // the paste goes on past what has come
+				break
+			}
+			kept = append(kept, in[:i+len(closer)]...)
+			in, pasting = in[i+len(closer):], false
+			continue
+		}
+		i := bytes.Index(in, opener)
+		if i < 0 {
+			// Keys, but the end may be the start of a marker.
+			for n := min(len(in), len(opener)-1); n > 0; n-- {
+				if bytes.HasSuffix(in, opener[:n]) {
+					kept = append(kept, in[len(in)-n:]...)
+					break
+				}
+			}
+			break
+		}
+		kept = append(kept, opener...)
+		in, pasting = in[i+len(opener):], true
+	}
+	t.input, t.held = kept, false
+	return pasting
 }
 
 // endPaste ends the paste with what has arrived.

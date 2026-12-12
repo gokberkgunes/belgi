@@ -108,6 +108,13 @@ A terminal that never sends the end marker leaves the program waiting,
 with typed keys going into the paste; quit signals still end it. That is
 the price of never running pasted text as commands.
 
+Keys read but not yet reported when another program takes the terminal
+(`Stop`, `Suspend`), or when `DiscardInput` drops what was typed during a
+stall, are dropped as stale, but paste text and markers among them are
+kept. So a paste survives a handoff or a discard, and none of its text
+becomes keys. A paste that is open across a handoff is marked `Lossy`,
+since the other program may have read part of it.
+
 A start marker split over two writes is held as long as it takes: from
 its second byte (`\e[`) on, nothing is reported until the next byte says
 whether it is a paste. Alt+[ therefore comes out only with the next key.

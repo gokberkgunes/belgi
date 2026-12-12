@@ -188,3 +188,90 @@ func TestHeldOpenerThatIsNoPaste(t *testing.T) {
 		t.Fatalf("Escape, [, a: got %+v, want %+v", all, want)
 	}
 }
+
+// RECHECK-2 A: a handoff can come while input is still unread: the key
+// that triggers it (ctrl-z) is decoded before what follows it. Paste
+// framing in that unread input must survive the handoff: an open paste,
+// a partial start marker, or the rest of a marker after a lone Escape.
+// Ordinary keys before them are dropped, as stale.
+func TestHandoffKeepsPasteFraming(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		before, after string
+		want          []Event // after the handoff
+	}{
+		{"opener behind ctrl-z", "\x1a\x1b[200~abc", "q\x1b[201~",
+			[]Event{{Kind: EventPaste, Text: "abcq", Lossy: true}}},
+		// Nothing of a paste can be lost before its marker is whole.
+		{"key and partial opener behind ctrl-z", "\x1aj\x1b[20", "0~q\x1b[201~",
+			[]Event{{Kind: EventPaste, Text: "q"}}},
+		{"complete paste and keys behind ctrl-z", "\x1aj\x1b[200~ab\x1b[201~k", "x",
+			[]Event{{Kind: EventPaste, Text: "ab"}, key("x")}},
+		{"plain keys behind ctrl-z", "\x1ajk", "x", []Event{key("x")}},
+	} {
+		tm, in := session(t)
+		unix.Write(in, []byte(c.before))
+		if ev, _ := tm.Next(time.Second); ev != key("ctrl-z") {
+			t.Fatalf("%s: first event %+v", c.name, ev)
+		}
+		tm.interruptInput() // what Stop's handoff does
+		unix.Write(in, []byte(c.after))
+		if got := events(t, tm, 100*time.Millisecond); !equal(got, c.want) {
+			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}
+
+// RECHECK-2 A, first case: a lone Escape timed out, the next bytes are
+// the start of the rest of a paste marker, and then the handoff comes.
+func TestHandoffKeepsLateOpener(t *testing.T) {
+	tm, in := session(t)
+	unix.Write(in, []byte("\x1b"))
+	if got := events(t, tm, 130*time.Millisecond); !equal(got, []Event{key("esc")}) {
+		t.Fatalf("lone Escape gave %+v", got)
+	}
+	unix.Write(in, []byte("[20"))
+	if got := events(t, tm, 120*time.Millisecond); len(got) != 0 {
+		t.Fatalf("the held rest gave %+v", got)
+	}
+	tm.interruptInput()
+	unix.Write(in, []byte("0~q\x1b[201~"))
+	if got := events(t, tm, 100*time.Millisecond); !equal(got, []Event{{Kind: EventPaste, Text: "q"}}) {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// RECHECK-2 B: DiscardInput drops keys typed while the program was stuck,
+// but must not break a paste: paste text and markers stay, whether the
+// closer comes during the discard or after it, and the next real key
+// still works.
+func TestDiscardKeepsPaste(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		before, during string
+		after          string
+		want           []Event
+	}{
+		{"paste open, closer after", "\x1b[200~abc", "", "q\x1b[201~k",
+			[]Event{{Kind: EventPaste, Text: "abcq"}, key("k")}},
+		{"paste open, closer during", "\x1b[200~abc", "def\x1b[201~xy", "k",
+			[]Event{{Kind: EventPaste, Text: "abcdef"}, key("k")}},
+		{"opener during", "", "zz\x1b[200~ab", "c\x1b[201~k",
+			[]Event{{Kind: EventPaste, Text: "abc"}, key("k")}},
+		{"only keys", "", "abc", "k", []Event{key("k")}},
+	} {
+		tm, in := session(t)
+		unix.Write(in, []byte(c.before))
+		if got := events(t, tm, 50*time.Millisecond); len(got) != 0 {
+			t.Fatalf("%s: before: %+v", c.name, got)
+		}
+		unix.Write(in, []byte(c.during))
+		if err := tm.DiscardInput(); err != nil {
+			t.Fatalf("%s: DiscardInput: %v", c.name, err)
+		}
+		unix.Write(in, []byte(c.after))
+		if got := events(t, tm, 100*time.Millisecond); !equal(got, c.want) {
+			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
+		}
+	}
+}

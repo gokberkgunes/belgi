@@ -261,3 +261,13 @@ func (e *Editor) referenceLine(width int) (term.Line, int) {
 	}
 	return Fit(term.Text(string(e.text[e.off:]), term.Plain), width), w(e.off, e.at)
 }
+
+// RECHECK 7: what a visible prompt shows is what it submits; a valid
+// U+FFFD is drawn as itself, not as "?".
+func TestEditorShowsReplacementCharacter(t *testing.T) {
+	var e Editor
+	e.Paste("x\ufffdy")
+	if line, _ := e.Line(4); text(line) != "x\ufffdy " {
+		t.Fatalf("Line(4) = %q", text(line))
+	}
+}

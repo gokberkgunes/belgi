@@ -114,14 +114,19 @@ func color(b *strings.Builder, c Color, base int) {
 
 // Clean makes text safe to print: tabs become spaces, and control
 // characters become '?'. These are C0, DEL and C1, which some terminals
-// run as escape sequences, and bytes that are not valid UTF-8.
+// run as escape sequences, and bytes that are not valid UTF-8. A valid
+// U+FFFD is text, and stays.
 func Clean(s string) string {
-	if !strings.ContainsFunc(s, unsafe) {
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, unsafe) {
 		return s
 	}
 	var b strings.Builder
-	for _, r := range s {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
 		switch {
+		case r == utf8.RuneError && size == 1: // not UTF-8
+			b.WriteByte('?')
 		case r == '\t':
 			b.WriteString("    ")
 		case unsafe(r):
@@ -133,9 +138,7 @@ func Clean(s string) string {
 	return b.String()
 }
 
-func unsafe(r rune) bool {
-	return r < 32 || r >= 127 && r < 160 || r == utf8.RuneError
-}
+func unsafe(r rune) bool { return r < 32 || r >= 127 && r < 160 }
 
 // Draw paints lines against bg, writing only the cells that changed.
 // Lines may be larger than the terminal: Draw drops text past the right

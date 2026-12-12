@@ -137,14 +137,16 @@ func TestEmojiPresentationOccupiesTwoCells(t *testing.T) {
 
 func TestCleanReplacesControlCharacters(t *testing.T) {
 	for in, want := range map[string]string{
-		"plain":      "plain",
-		"a\tb":       "a    b",
-		"a\x1b[2Jb":  "a?[2Jb",
-		"a\u009b2Jb": "a?2Jb", // C1 CSI
-		"a\u0085b":   "a?b",
-		"a\x7fb":     "a?b",
-		"a\xffb":     "a?b",
-		" çağ":       " çağ",
+		"plain":         "plain",
+		"a\tb":          "a    b",
+		"a\x1b[2Jb":     "a?[2Jb",
+		"a\u009b2Jb":    "a?2Jb", // C1 CSI
+		"a\u0085b":      "a?b",
+		"a\x7fb":        "a?b",
+		"a\xffb":        "a?b",
+		"x\ufffdy":      "x\ufffdy", // a valid U+FFFD is text: shown as itself
+		"x\xef\xbf\xbd": "x\ufffd",  // the same, as bytes
+		" çağ":          " çağ",
 	} {
 		if got := Clean(in); got != want {
 			t.Errorf("Clean(%q) = %q, want %q", in, got, want)

@@ -3,7 +3,6 @@ package belgi
 
 import (
 	"strings"
-	"unicode/utf8"
 
 	"github.com/gokberkgunes/belgi/term"
 )
@@ -71,40 +70,56 @@ func Clip(line term.Line, width int) term.Line {
 }
 
 // Wrap breaks text into lines of at most width cells, at spaces where it
-// can. Runs of spaces collapse, and a word longer than a line is split.
+// can. Runs of spaces collapse, and a word longer than a line is split
+// between characters. A character wider than a whole line (a two-cell
+// character when width is 1) becomes "?", as Clean does with what it
+// can't show, so that no line is wider than width.
 func Wrap(text string, width int) []string {
 	if width < 1 {
 		return nil
 	}
 	var out []string
-	line := ""
+	var line strings.Builder
+	lineWidth := 0
+	end := func() {
+		out = append(out, line.String())
+		line.Reset()
+		lineWidth = 0
+	}
 	for _, word := range strings.Fields(term.Clean(text)) {
-		for term.Width(word) > width {
-			if line != "" {
-				out = append(out, line)
-				line = ""
+		if w := term.Width(word); w <= width {
+			switch {
+			case line.Len() == 0:
+			case lineWidth+1+w <= width:
+				line.WriteByte(' ')
+				lineWidth++
+			default:
+				end()
 			}
-			cut := term.Cut(word, width)
-			if cut == "" { // a wide rune on a one-cell line
-				_, n := utf8.DecodeRuneInString(word)
-				cut = word[:n]
-			}
-			out = append(out, cut)
-			word = word[len(cut):]
+			line.WriteString(word)
+			lineWidth += w
+			continue
 		}
-		switch {
-		case word == "":
-		case line == "":
-			line = word
-		case term.Width(line)+1+term.Width(word) <= width:
-			line += " " + word
-		default:
-			out = append(out, line)
-			line = word
+		// A word longer than a line: split it, one glyph at a time.
+		if line.Len() > 0 {
+			end()
+		}
+		for i := 0; i < len(word); {
+			size, w := term.NextGlyph(word[i:])
+			glyph := word[i : i+size]
+			i += size
+			if w > width {
+				glyph, w = "?", 1
+			}
+			if lineWidth+w > width {
+				end()
+			}
+			line.WriteString(glyph)
+			lineWidth += w
 		}
 	}
-	if line != "" {
-		out = append(out, line)
+	if line.Len() > 0 {
+		end()
 	}
 	return out
 }

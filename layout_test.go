@@ -2,6 +2,7 @@ package belgi
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -84,14 +85,34 @@ func TestWrap(t *testing.T) {
 		{"the quick brown fox", 10, []string{"the quick", "brown fox"}},
 		{"a  b\tc", 10, []string{"a b c"}},
 		{"abcdefgh ij", 3, []string{"abc", "def", "gh", "ij"}},
-		{"日本語", 1, []string{"日", "本", "語"}},
+		{"日本語", 1, []string{"?", "?", "?"}}, // two-cell characters can't fit in one
+		{"a日b", 1, []string{"a", "?", "b"}},
+		{"\u0301 x", 5, []string{"\u0301 x"}},
 		{"日本語", 4, []string{"日本", "語"}},
 		{"a\x85b", 5, []string{"a?b"}},
 		{"", 5, nil},
 		{"abc", 0, nil},
 	} {
-		if got := Wrap(c.text, c.width); !reflect.DeepEqual(got, c.want) {
+		got := Wrap(c.text, c.width)
+		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("Wrap(%q, %d) = %q, want %q", c.text, c.width, got, c.want)
 		}
+		for _, l := range got {
+			if term.Width(l) > c.width {
+				t.Errorf("Wrap(%q, %d): line %q is too wide", c.text, c.width, l)
+			}
+		}
+	}
+}
+
+// BenchmarkWrapLongWord is one unbroken word of 32 to 128 KiB.
+func BenchmarkWrapLongWord(b *testing.B) {
+	for _, kib := range []int{32, 64, 128} {
+		text := strings.Repeat("x", kib<<10)
+		b.Run(strconv.Itoa(kib)+"KiB", func(b *testing.B) {
+			for b.Loop() {
+				Wrap(text, 77)
+			}
+		})
 	}
 }

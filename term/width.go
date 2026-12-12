@@ -51,6 +51,13 @@ func RuneWidth(r rune) int {
 	return 1
 }
 
+// NextGlyph returns the size in bytes and the width in cells of the first
+// glyph of s: a rune and any emoji presentation selector after it. Walking
+// a string with it measures each glyph once, so wrapping a long text
+// costs time in proportion to its length. s should already be cleaned
+// (see Clean): control characters are measured as they are.
+func NextGlyph(s string) (size, width int) { return nextGlyph(s) }
+
 // nextGlyph consumes a rune and any following emoji-presentation selector.
 // Keeping them together gives drawing and clipping the same cell count.
 func nextGlyph(s string) (size, width int) {

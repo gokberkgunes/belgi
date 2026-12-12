@@ -27,27 +27,17 @@ func TestMain(m *testing.M) {
 		helperStop()
 	case "run":
 		helperRun()
-	case "runfail":
-		helperRunFail(os.Getenv("BELGI_CMD"))
-	case "runcrash":
-		helperRunCrash()
+	case "command":
+		helperCommand()
 	case "ttou":
 		helperTTOU()
-	case "runthird":
-		helperRunThird()
-	case "thirdchild":
-		helperThirdChild()
 	case "sibling":
 		helperSibling()
 		os.Exit(0)
-	case "runnoctty":
-		helperRunNoCtty(os.Getenv("BELGI_CMD"))
 	case "runlaunch":
 		helperRunLaunch(os.Getenv("BELGI_CASE"))
 	case "runvanish":
 		helperRunVanish()
-	case "contrace":
-		helperContRace(os.Getenv("BELGI_DELAY"))
 	case "stall", "stall-stuck":
 		helperStall(os.Getenv("BELGI_HELPER") == "stall-stuck")
 	}

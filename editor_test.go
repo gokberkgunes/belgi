@@ -136,6 +136,9 @@ func TestEditorKeepsReplacementCharacter(t *testing.T) {
 	if !e.Paste("x\ufffdy") || e.Text() != "x\ufffdy" {
 		t.Fatalf("pasted: %q", e.Text())
 	}
+	if line, _ := e.Line(4); text(line) != "x\ufffdy " {
+		t.Fatalf("Line(4) = %q", text(line))
+	}
 	e.SetText("a\ufffdb")
 	if e.Text() != "a\ufffdb" {
 		t.Fatalf("set: %q", e.Text())
@@ -166,7 +169,7 @@ func TestEditorPasteReportsChanges(t *testing.T) {
 	}
 }
 
-// H3: a mark pasted alone, then a base typed before it, put the cursor
+// A mark pasted alone, then a base typed before it, put the cursor
 // inside the new glyph, and Line sliced text[2:1].
 func TestEditorLeadingMarkNoPanic(t *testing.T) {
 	var e Editor
@@ -260,14 +263,4 @@ func (e *Editor) referenceLine(width int) (term.Line, int) {
 		e.off = prev
 	}
 	return Fit(term.Text(string(e.text[e.off:]), term.Plain), width), w(e.off, e.at)
-}
-
-// RECHECK 7: what a visible prompt shows is what it submits; a valid
-// U+FFFD is drawn as itself, not as "?".
-func TestEditorShowsReplacementCharacter(t *testing.T) {
-	var e Editor
-	e.Paste("x\ufffdy")
-	if line, _ := e.Line(4); text(line) != "x\ufffdy " {
-		t.Fatalf("Line(4) = %q", text(line))
-	}
 }

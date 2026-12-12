@@ -17,7 +17,7 @@ import (
 )
 
 // stalledPipe returns a pipe whose write end is full, so a write blocks
-// until someone reads, and a function that reads what is left.
+// until someone reads.
 func stalledPipe(t *testing.T) (r, w int) {
 	t.Helper()
 	var p [2]int
@@ -33,7 +33,7 @@ func stalledPipe(t *testing.T) (r, w int) {
 	}
 }
 
-// M2: a Draw stuck on a terminal that stopped reading gives up once a
+// A Draw stuck on a terminal that stopped reading gives up once a
 // quit signal is pending, so the application can close.
 func TestQuitAbortsStalledDraw(t *testing.T) {
 	_, w := stalledPipe(t)
@@ -61,7 +61,7 @@ func TestQuitAbortsStalledDraw(t *testing.T) {
 	}
 }
 
-// M2: a forced exit while Suspend has handed the terminal to another
+// A forced exit while Suspend has handed the terminal to another
 // program leaves the terminal alone: it is that program's.
 func TestForcedExitDuringHandoffLeavesTerminal(t *testing.T) {
 	r, w := pipePair(t)
@@ -78,18 +78,7 @@ func TestForcedExitDuringHandoffLeavesTerminal(t *testing.T) {
 	}
 }
 
-// R1: the emergency reset starts with CAN, which ends an escape sequence
-// a draw may have left half written.
-func TestForcedExitCancelsHalfWrittenSequence(t *testing.T) {
-	r, w := pipePair(t)
-	tm := &Term{in: -1, outFD: w, orig: &term.State{}, exit: func(int) {}}
-	tm.forceExit(unix.SIGHUP)
-	if out := readAll(r); !strings.HasPrefix(out, "\x18") || !strings.Contains(out, "\x1b[?1049l") {
-		t.Fatalf("reset %q", out)
-	}
-}
-
-// L5: after a failed flush the next Draw starts afresh and repaints all.
+// After a failed flush the next Draw starts afresh and repaints all.
 func TestDrawRecoversAfterFailedFlush(t *testing.T) {
 	fw := &failOnce{}
 	tm := &Term{width: 10, height: 1}
@@ -212,7 +201,7 @@ func restored(t *testing.T, slave *os.File, before *unix.Termios) bool {
 	return err == nil && after.Lflag == before.Lflag && after.Iflag == before.Iflag && after.Oflag == before.Oflag
 }
 
-// M2: with output stalled, the first SIGTERM ends a program that handles
+// With output stalled, the first SIGTERM ends a program that handles
 // quits, and the terminal is restored.
 func TestFirstQuitEndsStalledProgram(t *testing.T) {
 	cmd, slave, before, done := startStalled(t, "stall")
@@ -225,7 +214,7 @@ func TestFirstQuitEndsStalledProgram(t *testing.T) {
 	}
 }
 
-// M2: a program stuck with stalled output ends on the second quit signal,
+// A program stuck with stalled output ends on the second quit signal,
 // with status 128 plus that signal, and the terminal restored.
 func TestSecondQuitEndsStuckProgram(t *testing.T) {
 	cmd, slave, before, done := startStalled(t, "stall-stuck")
@@ -243,7 +232,7 @@ func TestSecondQuitEndsStuckProgram(t *testing.T) {
 	}
 }
 
-// R1: a frame that holds the draw lock past forceExit's wait, with half
+// A frame that holds the draw lock past forceExit's wait, with half
 // an escape sequence already written. The reset still goes out, and CAN
 // comes right after the half sequence, so the terminal drops it rather
 // than read the reset as part of it.
@@ -269,13 +258,32 @@ func TestForcedExitAfterHalfWrittenFrame(t *testing.T) {
 	}
 }
 
-// RECHECK-2 C: after a Close whose restore failed, the session is over:
-// Draw, Next and Suspend refuse it, and a second Close touches nothing.
-func TestClosedSessionRefusesUse(t *testing.T) {
+func TestFailedCloseEndsSession(t *testing.T) {
+	_, slave := openPty(t)
+	tty := int(slave.Fd())
+	saved, err := term.GetState(tty)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r, w := pipePair(t)
-	tm := &Term{in: r, outFD: -1, old: &term.State{}, ctx: context.Background()}
+	// Reserve two private fd numbers. Simulate a bad input descriptor
+	// without closing the test process's own stdin or stdout.
+	in, err := unix.Dup(tty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := unix.Dup(tty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make input a pipe, so the first restore fails with ENOTTY.
+	if err := unix.Dup2(r, in); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(in)
+	tm := &Term{in: in, outFD: out, ownsOut: true, old: saved, ctx: context.Background()}
 	if err := tm.Close(); err == nil {
-		t.Fatal("restoring a pipe should fail")
+		t.Fatal("setup failed to induce restore error")
 	}
 	if _, err := tm.Draw(nil, 0); err == nil {
 		t.Error("Draw on a closed session")
@@ -286,5 +294,16 @@ func TestClosedSessionRefusesUse(t *testing.T) {
 	if err := tm.Suspend(func() error { return nil }); err == nil {
 		t.Error("Suspend on a closed session")
 	}
-	_ = w
+	// These numbers now refer to a working terminal and an unrelated pipe.
+	if err := unix.Dup2(tty, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Dup2(w, out); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(out)
+	_ = tm.Close()
+	if data := readAll(r); data != "" {
+		t.Fatalf("second Close wrote to a reused fd: %q", data)
+	}
 }

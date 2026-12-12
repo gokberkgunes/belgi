@@ -30,8 +30,9 @@ func outputFD(fd int) (output int, owned bool, err error) {
 }
 
 type outputWriter struct {
-	ctx context.Context
-	fd  int
+	ctx  context.Context
+	fd   int
+	stop func() bool // when it reports true, a write that would block gives up
 }
 
 func (w outputWriter) Write(p []byte) (int, error) {
@@ -51,6 +52,11 @@ func (w outputWriter) Write(p []byte) (int, error) {
 		case unix.EINTR:
 			continue
 		case unix.EAGAIN:
+			// The terminal isn't reading. Once a quit signal is pending,
+			// don't wait for it: the program should be able to close.
+			if w.stop != nil && w.stop() {
+				return written, ErrInterrupted
+			}
 			if _, err := unix.Poll(fds, 50); err != nil && err != unix.EINTR {
 				return written, err
 			}

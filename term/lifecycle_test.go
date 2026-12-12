@@ -25,6 +25,8 @@ func TestMain(m *testing.M) {
 		helperSuspend()
 	case "stop":
 		helperStop()
+	case "stall", "stall-stuck":
+		helperStall(os.Getenv("BELGI_HELPER") == "stall-stuck")
 	}
 	os.Exit(m.Run())
 }

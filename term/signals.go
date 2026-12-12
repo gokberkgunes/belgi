@@ -95,9 +95,29 @@ func (t *Term) forceExit(sig unix.Signal) {
 	if t.closed.Load() {
 		return // Close restores the terminal, and the program is ending
 	}
-	_ = term.Restore(t.in, t.orig)
+	if t.handingOff.Load() {
+		// The terminal belongs to the program Suspend runs: resetting
+		// it would break that program, which goes on running.
+		t.exit(128 + int(sig))
+		return
+	}
+	_ = term.Restore(t.in, t.orig) // first, whatever the display does
+	// Wait a little for a frame being drawn. A quit is pending, so a
+	// draw stuck on the terminal gives up within one poll; a terminal
+	// that never drains is not waited for. Then CAN ends any escape
+	// sequence the draw left half written, before the reset. If the
+	// output can't drain, the reset is best effort.
+	for deadline := time.Now().Add(200 * time.Millisecond); ; time.Sleep(5 * time.Millisecond) {
+		if t.drawing.TryLock() {
+			defer t.drawing.Unlock()
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	_, _ = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
+	_, _ = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte("\x18" + resetSequence))
 	cancel()
 	t.exit(128 + int(sig))
 }
@@ -135,3 +155,6 @@ func (t *Term) waitForeground() {
 		stopSelf()
 	}
 }
+
+// quitPending reports whether a quit signal has arrived.
+func (t *Term) quitPending() bool { return t.quit.Load() != 0 }

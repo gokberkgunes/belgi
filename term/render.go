@@ -142,10 +142,16 @@ func unsafe(r rune) bool {
 // edge, including a wide character that would straddle it, and lines past
 // the bottom. The returned flag reports a full repaint, which also clears
 // any image.
+//
+// After an error, the next Draw repaints the whole screen. Once a quit
+// signal is pending, a Draw that would wait for a terminal that isn't
+// reading returns ErrInterrupted instead.
 func (t *Term) Draw(lines []Line, bg Color) (full bool, err error) {
 	if t.old == nil {
 		return false, errInactive
 	}
+	t.drawing.Lock() // forceExit waits for a frame in progress
+	defer t.drawing.Unlock()
 	return t.draw(lines, bg)
 }
 
@@ -231,6 +237,10 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 	}
 	t.placeCursor(wrote)
 	if err := o.Flush(); err != nil {
+		// A bufio.Writer keeps its error: start a new one, and repaint.
+		if t.outW != nil {
+			o.Reset(t.outW)
+		}
 		t.prev = nil
 		t.cursorShown = true // unknown: hide it before the next write
 		return false, err

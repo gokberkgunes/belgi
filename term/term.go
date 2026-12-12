@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ type Term struct {
 	ownsOut    bool
 	ctx        context.Context
 	out        *bufio.Writer
+	outW       io.Writer // what out writes to, to reset out after an error
 	old        *term.State
 	orig       *term.State      // the terminal before Open, for forceExit
 	sigChans   []chan os.Signal // one per kind of signal; see watchSignals
@@ -42,6 +44,7 @@ type Term struct {
 	watching   chan struct{} // closed when watch returns
 	exit       func(int)     // os.Exit; tests replace it
 
+	drawing sync.Mutex  // held while Draw writes
 	closing sync.Mutex  // held while restoring the terminal for good
 	closed  atomic.Bool // Close has begun: quit signals are ignored
 
@@ -98,11 +101,12 @@ func OpenContext(ctx context.Context) (*Term, error) {
 		ownsOut: owned,
 		ctx:     ctx,
 		cancel:  cancel,
-		out:     bufio.NewWriterSize(outputWriter{ctx: ctx, fd: fd}, 1<<16),
 		waker:   w,
 		orig:    orig,
 		exit:    os.Exit,
 	}
+	t.outW = outputWriter{ctx: ctx, fd: fd, stop: t.quitPending}
+	t.out = bufio.NewWriterSize(t.outW, 1<<16)
 	t.opening.Store(true)
 	t.watchSignals()
 	if err := t.enter(); err != nil {

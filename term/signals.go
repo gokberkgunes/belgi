@@ -22,20 +22,12 @@ var quitSignals = []os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT, unix.SIGQU
 // resizes, and quit signals have room for a first and a second.
 func (t *Term) watchSignals() {
 	t.sigChans = []chan os.Signal{make(chan os.Signal, 1), make(chan os.Signal, 1), make(chan os.Signal, 4)}
-	t.watching = make(chan struct{})
 	for i, sigs := range [][]os.Signal{{unix.SIGWINCH}, {unix.SIGTSTP}, quitSignals} {
 		signal.Notify(t.sigChans[i], sigs...)
 	}
-	done := make(chan struct{}, len(t.sigChans))
 	for _, c := range t.sigChans {
-		go t.watch(c, done)
+		t.watchers.Go(func() { t.watch(c) })
 	}
-	go func(n int, all chan<- struct{}) {
-		for range n {
-			<-done
-		}
-		close(all)
-	}(len(t.sigChans), t.watching)
 }
 
 // stopSignals unregisters the session's signals and waits for the
@@ -48,15 +40,14 @@ func (t *Term) stopSignals() {
 		signal.Stop(c)
 		close(c) // ends its watcher; Stop means no more sends
 	}
-	<-t.watching
-	t.sigChans, t.watching = nil, nil
+	t.watchers.Wait()
+	t.sigChans = nil
 }
 
 // watch turns signals into wakes until signals is closed. It runs on its
 // own goroutine, so it touches only the waker and fields set before it
 // started.
-func (t *Term) watch(signals <-chan os.Signal, done chan<- struct{}) {
-	defer func() { done <- struct{}{} }()
+func (t *Term) watch(signals <-chan os.Signal) {
 	for sig := range signals {
 		switch sig {
 		case unix.SIGWINCH:

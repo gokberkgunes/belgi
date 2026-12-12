@@ -39,10 +39,10 @@ type Term struct {
 	waker      *waker
 	quit       atomic.Int32 // the first quit signal, 0 for none
 	cancel     context.CancelFunc
-	opening    atomic.Bool   // Open has not finished
-	handingOff atomic.Bool   // Suspend has given the terminal away
-	watching   chan struct{} // closed when watch returns
-	exit       func(int)     // os.Exit; tests replace it
+	opening    atomic.Bool    // Open has not finished
+	handingOff atomic.Bool    // Suspend has given the terminal away
+	watchers   sync.WaitGroup // the watchers, done once their channels close
+	exit       func(int)      // os.Exit; tests replace it
 
 	drawing sync.Mutex  // held while Draw writes
 	closing sync.Mutex  // held while restoring the terminal for good

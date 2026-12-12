@@ -80,7 +80,7 @@ func TestWakeAfterCloseIsHarmless(t *testing.T) {
 func TestResizeAndWakeBothArrive(t *testing.T) {
 	tm, _ := session(t)
 	signals := make(chan os.Signal, 1)
-	go tm.watch(signals, make(chan struct{}, 1))
+	go tm.watch(signals)
 	defer close(signals)
 	signals <- unix.SIGWINCH
 	tm.Wake()
@@ -113,7 +113,7 @@ func TestQuitSignals(t *testing.T) {
 	tm.exit = func(code int) { exited <- code }
 
 	signals := make(chan os.Signal, 1)
-	go tm.watch(signals, make(chan struct{}, 1))
+	go tm.watch(signals)
 	defer close(signals)
 
 	signals <- unix.SIGTSTP
@@ -150,8 +150,8 @@ func TestQuitSignals(t *testing.T) {
 func TestMixedReasonsRounds(t *testing.T) {
 	tm, in := session(t)
 	resize, stop := make(chan os.Signal, 1), make(chan os.Signal, 1)
-	go tm.watch(resize, make(chan struct{}, 1))
-	go tm.watch(stop, make(chan struct{}, 1))
+	go tm.watch(resize)
+	go tm.watch(stop)
 	defer close(resize)
 	defer close(stop)
 	rng := rand.New(rand.NewPCG(1, 2))

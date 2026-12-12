@@ -201,13 +201,10 @@ func TestQueuedQuitAfterCloseDoesNotExit(t *testing.T) {
 	tm.cancel = func() {}
 	quits := make(chan os.Signal, 4)
 	tm.sigChans = []chan os.Signal{quits}
-	tm.watching = make(chan struct{})
 	quits <- unix.SIGTERM
 	quits <- unix.SIGHUP
 	w.mu.Lock() // the watcher blocks in wake on the first signal
-	done := make(chan struct{}, 1)
-	go tm.watch(quits, done)
-	go func() { <-done; close(tm.watching) }()
+	tm.watchers.Go(func() { tm.watch(quits) })
 	closed := make(chan error, 1)
 	go func() { closed <- tm.Close() }()
 	for !tm.closed.Load() {

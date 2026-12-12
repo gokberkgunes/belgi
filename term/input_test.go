@@ -35,6 +35,12 @@ func TestDecode(t *testing.T) {
 		{in: "\xffa", want: Event{Kind: EventInvalid}, used: 1},
 		{in: "\xff\xfe\x80a", want: Event{Kind: EventInvalid}, used: 3},
 		{in: "\xc3a", want: Event{Kind: EventInvalid}, used: 1},
+		// NUL and C1 controls are not text and no key: invalid input, so a
+		// prompt knows something typed was dropped.
+		{in: "\x00a", want: Event{Kind: EventInvalid}, used: 1},
+		{in: "\u0085a", want: Event{Kind: EventInvalid}, used: 2},
+		{in: "\u009b", want: Event{Kind: EventInvalid}, used: 2},
+		{in: "\u00a0", want: key("\u00a0"), used: 2},
 		// A split character waits for the rest, then counts as malformed.
 		{in: "\xc3"},
 		{in: "\xc3", expired: true, want: Event{Kind: EventInvalid}, used: 1},

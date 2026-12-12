@@ -34,9 +34,9 @@ const (
 // EventPaste carries up to 64 KiB of UTF-8 clipboard text in Text.
 // Lossy marks a paste that lost something on the way: bytes that were
 // not UTF-8, or text past 64 KiB. EventInvalid stands for typed bytes that
-// are not UTF-8, which a terminal set to another encoding can send; they
-// are not passed on as characters, so they can't change a passphrase
-// unnoticed. A valid U+FFFD is an ordinary key.
+// are not text: bytes that are not UTF-8 (a terminal set to another
+// encoding sends those), NUL, and C1 controls. They are not passed on as
+// characters, so they can't change a passphrase unnoticed. A valid U+FFFD is an ordinary key.
 // EventWake follows a call to Wake. EventQuit carries the name of a quit
 // signal, such as "SIGTERM", in Text. A SIGTSTP arrives as the key
 // "ctrl-z", so one binding to Stop handles both.
@@ -353,8 +353,8 @@ func decode(b []byte, expired bool) (Event, int) {
 		return key("backspace"), 1
 	case '\t':
 		return key("tab"), 1
-	case 0:
-		return Event{}, 1
+	case 0: // NUL is no text and no key; a prompt must know it was typed
+		return Event{Kind: EventInvalid}, 1
 	}
 	if c < ' ' {
 		return key("ctrl-" + string(rune('a'+c-1))), 1
@@ -365,6 +365,9 @@ func decode(b []byte, expired bool) (Event, int) {
 	r, n := utf8.DecodeRune(b)
 	if r == utf8.RuneError && n == 1 {
 		return Event{Kind: EventInvalid}, malformedRun(b, expired)
+	}
+	if r >= 0x80 && r < 0xa0 { // a C1 control: valid UTF-8, but not text
+		return Event{Kind: EventInvalid}, n
 	}
 	return key(string(r)), n
 }

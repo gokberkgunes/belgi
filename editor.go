@@ -21,10 +21,12 @@ type Editor struct {
 	off  int // first rune shown, kept between Line calls
 }
 
-// SetText replaces the text and puts the cursor at its end.
+// SetText replaces the text and puts the cursor at its end. The text is
+// cleaned as Paste cleans it.
 func (e *Editor) SetText(s string) {
 	e.text, e.at, e.off = nil, 0, 0
-	e.insert(clean(s))
+	r, _ := clean(s)
+	e.insert(r)
 }
 
 // Text returns the text.
@@ -67,7 +69,9 @@ func (e *Editor) Key(key string) bool {
 		e.text = e.text[:e.at]
 	default:
 		r, size := utf8.DecodeRuneInString(key)
-		if size == 0 || size != len(key) || unicode.IsControl(r) || r == utf8.RuneError {
+		// One valid character. U+FFFD counts: dropping it would let two
+		// different passphrases look the same.
+		if size == 0 || size != len(key) || !utf8.ValidString(key) || unicode.IsControl(r) {
 			return false
 		}
 		e.insert([]rune{r})
@@ -76,28 +80,47 @@ func (e *Editor) Key(key string) bool {
 }
 
 // Paste inserts text at the cursor. Line breaks and tabs become spaces,
-// and other control characters are dropped.
-func (e *Editor) Paste(s string) { e.insert(clean(s)) }
-
-func clean(s string) []rune {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	return []rune(strings.Map(func(r rune) rune {
-		switch {
-		case r == '\n', r == '\r', r == '\t':
-			return ' '
-		case unicode.IsControl(r), r == utf8.RuneError:
-			return -1
-		}
-		return r
-	}, s))
+// and other control characters and bytes that are not UTF-8 are dropped.
+// It reports whether the text went in unchanged: not cleaned, and not cut
+// short by Limit. A passphrase prompt should refuse the input otherwise.
+func (e *Editor) Paste(s string) (exact bool) {
+	r, exact := clean(s)
+	return e.insert(r) && exact
 }
 
-func (e *Editor) insert(r []rune) {
+// clean makes s one line of printable characters, and reports whether
+// that left it unchanged. A valid U+FFFD is kept.
+func clean(s string) (out []rune, exact bool) {
+	exact = true
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		switch {
+		case r == utf8.RuneError && size == 1: // not UTF-8
+			exact = false
+		case r == '\r' && strings.HasPrefix(s[i:], "\n"): // CRLF: one break
+			exact = false
+		case r == '\n', r == '\r', r == '\t':
+			out, exact = append(out, ' '), false
+		case unicode.IsControl(r):
+			exact = false
+		default:
+			out = append(out, r)
+		}
+	}
+	return out, exact
+}
+
+// insert puts r at the cursor and reports whether all of it fit.
+func (e *Editor) insert(r []rune) bool {
+	all := true
 	if e.Limit > 0 {
-		r = r[:min(len(r), max(e.Limit-len(e.text), 0))]
+		n := min(len(r), max(e.Limit-len(e.text), 0))
+		all, r = n == len(r), r[:n]
 	}
 	e.text = slices.Insert(e.text, e.at, r...)
 	e.at += len(r)
+	return all
 }
 
 // glyphStart moves i back to the start of its glyph, past combining

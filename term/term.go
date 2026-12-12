@@ -52,6 +52,7 @@ type Term struct {
 	partialUntil time.Time
 	pasting      bool
 	paste        []byte
+	pasteLossy   bool // part of the paste was dropped
 }
 
 // Open enters raw mode, switches to the alternate screen, and enables

@@ -119,3 +119,48 @@ func text(line term.Line) string {
 	}
 	return b.String()
 }
+
+// U+FFFD is an ordinary character: it must reach the text, or two
+// different passphrases could look the same.
+func TestEditorKeepsReplacementCharacter(t *testing.T) {
+	var e Editor
+	keys(&e, "x \ufffd y")
+	if e.Text() != "x\ufffdy" {
+		t.Fatalf("typed: %q", e.Text())
+	}
+	if e.Key("\xff") || e.Key("ab") || e.Text() != "x\ufffdy" {
+		t.Fatalf("a malformed or multi-rune key changed the text: %q", e.Text())
+	}
+	e.SetText("")
+	if !e.Paste("x\ufffdy") || e.Text() != "x\ufffdy" {
+		t.Fatalf("pasted: %q", e.Text())
+	}
+	e.SetText("a\ufffdb")
+	if e.Text() != "a\ufffdb" {
+		t.Fatalf("set: %q", e.Text())
+	}
+}
+
+// Paste reports whether the text went in unchanged, so a caller can
+// refuse a passphrase that was normalized, cut or had bad bytes.
+func TestEditorPasteReportsChanges(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		limit int
+		exact bool
+	}{
+		{"plain", 0, true},
+		{"x\ufffdy", 0, true},
+		{"a\tb", 0, false},
+		{"a\nb", 0, false},
+		{"a\x1bb", 0, false},
+		{"a\xffb", 0, false},
+		{"abcdef", 4, false},
+		{"abcd", 4, true},
+	} {
+		e := Editor{Limit: c.limit}
+		if got := e.Paste(c.in); got != c.exact {
+			t.Errorf("Paste(%q) with limit %d = %v, want %v (text %q)", c.in, c.limit, got, c.exact, e.Text())
+		}
+	}
+}

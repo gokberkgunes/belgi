@@ -25,18 +25,25 @@ const (
 	EventPaste
 	EventWake
 	EventQuit
+	EventInvalid
 	pasteStart
 )
 
 // Event carries one terminal input event. Text holds the key for EventKey
 // and the semicolon-delimited parameters for EventDeviceAttributes.
 // EventPaste carries up to 64 KiB of UTF-8 clipboard text in Text.
+// Lossy marks a paste that lost something on the way: bytes that were
+// not UTF-8, or text past 64 KiB. EventInvalid stands for typed bytes that
+// are not UTF-8, which a terminal set to another encoding can send; they
+// are not passed on as characters, so they can't change a passphrase
+// unnoticed. A valid U+FFFD is an ordinary key.
 // EventWake follows a call to Wake. EventQuit carries the name of a quit
 // signal, such as "SIGTERM", in Text. A SIGTSTP arrives as the key
 // "ctrl-z", so one binding to Stop handles both.
 type Event struct {
-	Kind EventKind
-	Text string
+	Kind  EventKind
+	Text  string
+	Lossy bool
 }
 
 const (
@@ -194,6 +201,7 @@ func (t *Term) resetInput() {
 	t.input = nil
 	t.pasting = false
 	t.paste = nil
+	t.pasteLossy = false
 	t.partialUntil = time.Time{}
 }
 
@@ -213,16 +221,21 @@ func (t *Term) readPaste() Event {
 	}
 	t.appendPaste(t.input[:n])
 	t.input = t.input[n+len(end):]
-	text := strings.ToValidUTF8(string(t.paste), "")
-	t.paste = nil
-	t.pasting = false
-	return Event{Kind: EventPaste, Text: text}
+	text, lossy := string(t.paste), t.pasteLossy
+	if !utf8.ValidString(text) {
+		text, lossy = strings.ToValidUTF8(text, ""), true
+	}
+	t.paste, t.pasting, t.pasteLossy = nil, false, false
+	return Event{Kind: EventPaste, Text: text, Lossy: lossy}
 }
 
 func (t *Term) appendPaste(b []byte) {
 	const maxPaste = 64 << 10
 	remaining := min(len(b), maxPaste-len(t.paste))
 	t.paste = append(t.paste, b[:remaining]...)
+	if remaining < len(b) {
+		t.pasteLossy = true
+	}
 }
 
 func (t *Term) setCellSize(s string) bool {
@@ -262,7 +275,26 @@ func decode(b []byte, expired bool) (Event, int) {
 		return Event{}, 0
 	}
 	r, n := utf8.DecodeRune(b)
+	if r == utf8.RuneError && n == 1 {
+		return Event{Kind: EventInvalid}, malformedRun(b, expired)
+	}
 	return key(string(r)), n
+}
+
+// malformedRun is how many leading bytes of b are not UTF-8, at least one.
+// It stops at a byte that may start a character still being read.
+func malformedRun(b []byte, expired bool) int {
+	i := 1
+	for i < len(b) && b[i] >= utf8.RuneSelf {
+		if !expired && !utf8.FullRune(b[i:]) {
+			break
+		}
+		if r, n := utf8.DecodeRune(b[i:]); r != utf8.RuneError || n != 1 {
+			break
+		}
+		i++
+	}
+	return i
 }
 
 func key(name string) Event { return Event{Kind: EventKey, Text: name} }

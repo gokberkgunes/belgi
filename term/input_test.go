@@ -29,6 +29,15 @@ func TestDecode(t *testing.T) {
 		{in: "ü"[:1]},
 		{in: "ü", want: key("ü"), used: 2},
 		{in: "\x03", want: key("ctrl-c"), used: 1},
+		// A valid U+FFFD is a key like any other character.
+		{in: "\xef\xbf\xbd", want: key("\ufffd"), used: 3},
+		// Malformed bytes are not keys: one event for the whole run.
+		{in: "\xffa", want: Event{Kind: EventInvalid}, used: 1},
+		{in: "\xff\xfe\x80a", want: Event{Kind: EventInvalid}, used: 3},
+		{in: "\xc3a", want: Event{Kind: EventInvalid}, used: 1},
+		// A split character waits for the rest, then counts as malformed.
+		{in: "\xc3"},
+		{in: "\xc3", expired: true, want: Event{Kind: EventInvalid}, used: 1},
 	} {
 		event, used := decode([]byte(tt.in), tt.expired)
 		if event != tt.want || used != tt.used {
@@ -53,7 +62,26 @@ func TestLargePaste(t *testing.T) {
 	text := strings.Repeat("a", 70<<10)
 	tm := Term{pasting: true, input: []byte(text + "\x1b[201~j")}
 	event := tm.readPaste()
-	if event.Kind != EventPaste || event.Text != text[:64<<10] || string(tm.input) != "j" {
-		t.Fatalf("oversized paste yielded kind %v, length %d, suffix %q", event.Kind, len(event.Text), tm.input)
+	if event.Kind != EventPaste || event.Text != text[:64<<10] || !event.Lossy || string(tm.input) != "j" {
+		t.Fatalf("oversized paste yielded kind %v, length %d, lossy %v, suffix %q", event.Kind, len(event.Text), event.Lossy, tm.input)
+	}
+}
+
+// A paste keeps a valid U+FFFD and marks one with malformed bytes as lossy.
+func TestPasteEncoding(t *testing.T) {
+	for _, c := range []struct {
+		in, want string
+		lossy    bool
+	}{
+		{"x\ufffdy", "x\ufffdy", false},
+		{"x\xffy", "xy", true},
+		{"\xc3", "", true}, // cut off at the closer
+		{"ok", "ok", false},
+	} {
+		tm := Term{pasting: true, input: []byte(c.in + "\x1b[201~")}
+		event := tm.readPaste()
+		if event.Kind != EventPaste || event.Text != c.want || event.Lossy != c.lossy {
+			t.Errorf("paste %q = %+v, want text %q, lossy %v", c.in, event, c.want, c.lossy)
+		}
 	}
 }

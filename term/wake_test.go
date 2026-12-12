@@ -79,7 +79,7 @@ func TestWakeAfterCloseIsHarmless(t *testing.T) {
 func TestResizeAndWakeBothArrive(t *testing.T) {
 	tm, _ := session(t)
 	signals := make(chan os.Signal, 1)
-	go tm.watch(signals)
+	go tm.watch(signals, make(chan struct{}))
 	defer close(signals)
 	signals <- unix.SIGWINCH
 	tm.Wake()
@@ -109,11 +109,10 @@ func TestQuitSignals(t *testing.T) {
 	defer unix.Close(p[1])
 	tm.outFD, tm.orig = p[1], &term.State{}
 	exited := make(chan int, 1)
-	exit = func(code int) { exited <- code }
-	defer func() { exit = os.Exit }()
+	tm.exit = func(code int) { exited <- code }
 
 	signals := make(chan os.Signal, 1)
-	go tm.watch(signals)
+	go tm.watch(signals, make(chan struct{}))
 	defer close(signals)
 
 	signals <- unix.SIGTSTP

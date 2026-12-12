@@ -17,6 +17,9 @@ import (
 
 var errInactive = errors.New("belgi: terminal is inactive")
 
+// ErrInterrupted is returned by Open when a quit signal arrived first.
+var ErrInterrupted = errors.New("belgi: interrupted by a quit signal")
+
 // Term is a terminal session using standard input and output. Call its
 // methods from a single goroutine, except Wake. Use Open to start a session.
 //
@@ -33,9 +36,13 @@ type Term struct {
 	signals   chan os.Signal
 	waker     *waker
 	quit      atomic.Int32 // the first quit signal, 0 for none
+	cancel    context.CancelFunc
+	opening   atomic.Bool   // Open has not finished
+	watching  chan struct{} // closed when watch returns
+	exit      func(int)     // os.Exit; tests replace it
 
-	closing sync.Mutex // held while closing outFD
-	closed  bool
+	closing sync.Mutex  // held while restoring the terminal for good
+	closed  atomic.Bool // Close has begun: quit signals are ignored
 
 	width, height         int
 	cellWidth, cellHeight int
@@ -75,19 +82,35 @@ func OpenContext(ctx context.Context) (*Term, error) {
 	if err != nil {
 		return nil, errors.Join(err, closeOwned(fd, owned))
 	}
+	in := int(os.Stdin.Fd())
+	// The state to restore in an emergency is saved before anything
+	// changes, and signals are watched from then on: a quit signal during
+	// Open cancels its output and Open undoes what it did.
+	orig, err := term.GetState(in)
+	if err != nil {
+		return nil, errors.Join(err, closeOwned(fd, owned), w.close())
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	t := &Term{
-		in:      int(os.Stdin.Fd()),
+		in:      in,
 		outFD:   fd,
 		ownsOut: owned,
 		ctx:     ctx,
+		cancel:  cancel,
 		out:     bufio.NewWriterSize(outputWriter{ctx: ctx, fd: fd}, 1<<16),
 		waker:   w,
+		orig:    orig,
+		exit:    os.Exit,
 	}
-	if err := t.enter(); err != nil {
-		return nil, errors.Join(err, t.closeOutput(), w.close())
-	}
-	t.orig = t.old
+	t.opening.Store(true)
 	t.watchSignals()
+	if err := t.enter(); err != nil {
+		if t.quit.Load() != 0 {
+			err = ErrInterrupted
+		}
+		return nil, errors.Join(err, t.Close())
+	}
+	t.opening.Store(false)
 	return t, nil
 }
 
@@ -138,13 +161,19 @@ func (t *Term) leave() error {
 // resetSequence undoes what enter turns on.
 const resetSequence = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
 
-// Close restores the terminal. It may be called more than once.
+// Close restores the terminal. It may be called more than once. From
+// the moment it starts, quit signals are ignored: the program is closing.
+// The terminal is restored before signals are unregistered, so a signal
+// can't kill the process in between with the terminal still raw.
 func (t *Term) Close() error {
-	t.stopSignals()
+	t.closed.Store(true)
 	t.closing.Lock()
-	defer t.closing.Unlock()
-	t.closed = true
 	err := errors.Join(t.leave(), t.closeOutput())
+	t.closing.Unlock()
+	t.stopSignals() // and waits for the watcher, which needs no lock now
+	if t.cancel != nil {
+		t.cancel()
+	}
 	if t.waker != nil {
 		err = errors.Join(err, t.waker.close())
 	}

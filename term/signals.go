@@ -15,28 +15,30 @@ import (
 // second restores the terminal and exits.
 var quitSignals = []os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT, unix.SIGQUIT}
 
-// exit is os.Exit, replaced in tests.
-var exit = os.Exit
-
 func (t *Term) watchSignals() {
 	t.signals = make(chan os.Signal, 4)
+	t.watching = make(chan struct{})
 	signal.Notify(t.signals, append([]os.Signal{unix.SIGWINCH, unix.SIGTSTP}, quitSignals...)...)
-	go t.watch(t.signals)
+	go t.watch(t.signals, t.watching)
 }
 
+// stopSignals unregisters the session's signals and waits for the
+// watcher to finish, so no stale signal acts after Close.
 func (t *Term) stopSignals() {
 	if t.signals == nil {
 		return
 	}
 	signal.Stop(t.signals)
 	close(t.signals) // ends watch; Stop means no more sends
-	t.signals = nil
+	<-t.watching
+	t.signals, t.watching = nil, nil
 }
 
 // watch turns signals into wakes until signals is closed. It runs on its
 // own goroutine, so it touches only the waker and fields set before it
 // started.
-func (t *Term) watch(signals <-chan os.Signal) {
+func (t *Term) watch(signals <-chan os.Signal, done chan<- struct{}) {
+	defer close(done)
 	for sig := range signals {
 		switch sig {
 		case unix.SIGWINCH:
@@ -44,9 +46,16 @@ func (t *Term) watch(signals <-chan os.Signal) {
 		case unix.SIGTSTP:
 			t.waker.wake(wakeStop)
 		default:
+			if t.closed.Load() {
+				continue // closing anyway; a stale signal must not exit
+			}
 			s := sig.(unix.Signal)
 			if !t.quit.CompareAndSwap(0, int32(s)) {
 				t.forceExit(s)
+				continue
+			}
+			if t.opening.Load() {
+				t.cancel() // Open is stuck writing: give up on it
 			}
 			t.waker.wake(wakeQuit)
 		}
@@ -57,13 +66,15 @@ func (t *Term) watch(signals <-chan os.Signal) {
 // quit signal: the application may not be calling Next any more.
 func (t *Term) forceExit(sig unix.Signal) {
 	t.closing.Lock() // keeps Close from closing outFD meanwhile
-	if !t.closed {
-		_ = term.Restore(t.in, t.orig)
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		_, _ = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
-		cancel()
+	defer t.closing.Unlock()
+	if t.closed.Load() {
+		return // Close restores the terminal, and the program is ending
 	}
-	exit(128 + int(sig))
+	_ = term.Restore(t.in, t.orig)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	_, _ = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
+	cancel()
+	t.exit(128 + int(sig))
 }
 
 // Stop restores the terminal and stops the process, as Ctrl-Z does in a

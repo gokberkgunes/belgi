@@ -159,13 +159,7 @@ func (t *Term) leave() (restore, display error) {
 	}
 	t.old = nil
 	t.interruptInput()
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	_, display = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
-	if t.ctx.Err() != nil && errors.Is(display, context.DeadlineExceeded) {
-		display = nil
-	}
-	return nil, display
+	return nil, t.resetDisplay()
 }
 
 // leaveFinal is leave for Close: the session ends even if the settings
@@ -180,14 +174,22 @@ func (t *Term) leaveFinal() error {
 	t.resetInput()
 	var display error
 	if t.outFD >= 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		_, display = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte(resetSequence))
-		cancel()
-		if t.ctx != nil && t.ctx.Err() != nil && errors.Is(display, context.DeadlineExceeded) {
-			display = nil
-		}
+		display = t.resetDisplay()
 	}
 	return errors.Join(restore, display)
+}
+
+// resetDisplay writes resetSequence, giving a terminal that isn't reading
+// 150 ms. Once a quit is pending (the session's context is done), running
+// out of that time is expected, not an error.
+func (t *Term) resetDisplay() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err := outputWriter{ctx: ctx, fd: t.outFD}.Write([]byte(resetSequence))
+	if t.ctx != nil && t.ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
 }
 
 // leaveAll is leave with both errors in one.

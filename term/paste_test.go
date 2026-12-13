@@ -130,8 +130,9 @@ func TestHeldOpenerThatIsNoPaste(t *testing.T) {
 	}
 }
 
-// A handoff can come while input is still unread: the key
-// that triggers it (ctrl-z) is decoded before what follows it. Paste
+// A handoff can come while input is still unread: the key that
+// triggers it (ctrl-z here, as an app might bind it) is decoded before
+// what follows it. Paste
 // framing in that unread input must survive the handoff: an open paste,
 // a partial start marker, or the rest of a marker after a lone Escape.
 // Ordinary keys before them are dropped, as stale.
@@ -155,7 +156,7 @@ func TestHandoffKeepsPasteFraming(t *testing.T) {
 		if ev, _ := tm.Next(time.Second); ev != key("ctrl-z") {
 			t.Fatalf("%s: first event %+v", c.name, ev)
 		}
-		tm.interruptInput() // what Stop's handoff does
+		tm.interruptInput() // what Run's handoff does
 		unix.Write(in, []byte(c.after))
 		if got := events(t, tm, 100*time.Millisecond); !slices.Equal(got, c.want) {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)

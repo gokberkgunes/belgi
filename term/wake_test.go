@@ -116,13 +116,10 @@ func TestQuitSignals(t *testing.T) {
 	go tm.watch(signals)
 	defer close(signals)
 
+	// A session never stops: a SIGTSTP from outside is a quit.
 	signals <- unix.SIGTSTP
-	if ev, _ := tm.Next(time.Second); ev != key("ctrl-z") {
-		t.Fatalf("SIGTSTP gave %+v, want the ctrl-z key", ev)
-	}
-	signals <- unix.SIGTERM
-	if ev, _ := tm.Next(time.Second); ev.Kind != EventQuit || ev.Text != "SIGTERM" {
-		t.Fatalf("SIGTERM gave %+v, want EventQuit", ev)
+	if ev, _ := tm.Next(time.Second); ev.Kind != EventQuit || ev.Text != "SIGTSTP" {
+		t.Fatalf("SIGTSTP gave %+v, want EventQuit", ev)
 	}
 	select {
 	case code := <-exited:
@@ -144,20 +141,18 @@ func TestQuitSignals(t *testing.T) {
 	}
 }
 
-// Plan part 6: in each of 1000 rounds, a random mix of Wake, resize,
-// SIGTSTP and a typed key goes in at once. Each must come out exactly
+// Plan part 6: in each of 1000 rounds, a random mix of Wake, resize
+// and a typed key goes in at once. Each must come out exactly
 // once, with nothing extra; a watchdog catches a hang.
 func TestMixedReasonsRounds(t *testing.T) {
 	tm, in := session(t)
-	resize, stop := make(chan os.Signal, 1), make(chan os.Signal, 1)
+	resize := make(chan os.Signal, 1)
 	go tm.watch(resize)
-	go tm.watch(stop)
 	defer close(resize)
-	defer close(stop)
 	rng := rand.New(rand.NewPCG(1, 2))
 	for round := range 1000 {
 		want := map[string]bool{}
-		mix := rng.IntN(15) + 1
+		mix := rng.IntN(7) + 1
 		if mix&1 != 0 {
 			tm.Wake()
 			want["wake"] = true
@@ -167,10 +162,6 @@ func TestMixedReasonsRounds(t *testing.T) {
 			want["resize"] = true
 		}
 		if mix&4 != 0 {
-			stop <- unix.SIGTSTP
-			want["ctrl-z"] = true
-		}
-		if mix&8 != 0 {
 			unix.Write(in, []byte("j\x1b[999zk")) // an unknown sequence between keys
 			want["j"], want["k"] = true, true
 		}
@@ -199,40 +190,25 @@ func TestMixedReasonsRounds(t *testing.T) {
 	}
 }
 
-// L4 and RECHECK 5: the resize event Stop sends after a resume doesn't
-// repaint again (resuming already did), but a real SIGWINCH always does,
-// even when the size ends where it was: a shrink and grow while stopped
-// can leave the screen damaged.
+// RECHECK 5: a SIGWINCH always repaints, even when the size ends where
+// it was: a shrink and grow can leave the screen damaged.
 func TestResizeRepaints(t *testing.T) {
 	tm, _ := session(t)
 	tm.width, tm.height = 80, 24 // what refreshSize falls back to on a pipe
 	tm.prev = [][]cell{{}}
-	tm.waker.wake(wakeResume)
-	if ev, _ := tm.Next(time.Second); ev.Kind != EventResize || tm.prev == nil {
-		t.Fatalf("after a resume: event %+v, screen invalidated %v", ev, tm.prev == nil)
-	}
 	tm.waker.wake(wakeResize)
 	if ev, _ := tm.Next(time.Second); ev.Kind != EventResize || tm.prev != nil {
-		t.Fatalf("real SIGWINCH, same size: event %+v, screen invalidated %v", ev, tm.prev == nil)
-	}
-	tm.prev = [][]cell{{}}
-	tm.waker.wake(wakeResume)
-	tm.waker.wake(wakeResize)
-	if ev, _ := tm.Next(time.Second); ev.Kind != EventResize || tm.prev != nil {
-		t.Fatalf("both: event %+v, screen invalidated %v", ev, tm.prev == nil)
-	}
-	if ev, _ := tm.Next(10 * time.Millisecond); ev.Kind != EventTimeout {
-		t.Fatalf("both together give one event, got another: %+v", ev)
+		t.Fatalf("SIGWINCH, same size: event %+v, screen invalidated %v", ev, tm.prev == nil)
 	}
 }
 
 // Wake reasons that are pending together come one per Next: a quit
-// first, then ctrl-z, a resize, and a wake last, so nothing delays a quit.
+// first, then a resize, and a wake last, so nothing delays a quit.
 func TestPendingOrder(t *testing.T) {
 	tm, _ := session(t)
 	tm.quit.Store(int32(unix.SIGTERM))
-	tm.waker.wake(wakeCall | wakeResize | wakeStop | wakeQuit)
-	for _, want := range []Event{{Kind: EventQuit, Text: "SIGTERM"}, key("ctrl-z"), {Kind: EventResize}, {Kind: EventWake}} {
+	tm.waker.wake(wakeCall | wakeResize | wakeQuit)
+	for _, want := range []Event{{Kind: EventQuit, Text: "SIGTERM"}, {Kind: EventResize}, {Kind: EventWake}} {
 		if ev, err := tm.Next(time.Second); err != nil || ev.Kind != want.Kind || ev.Text != want.Text {
 			t.Fatalf("got %+v (%v), want %+v", ev, err, want)
 		}

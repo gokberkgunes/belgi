@@ -48,8 +48,8 @@ const (
 // encoding sends those), NUL, and C1 controls. They are not passed on as
 // characters, so they can't change a passphrase unnoticed. A valid U+FFFD is an ordinary key.
 // EventWake follows a call to Wake. EventQuit carries the name of a quit
-// signal, such as "SIGTERM", in Text. A SIGTSTP arrives as the key
-// "ctrl-z", so one binding to Stop handles both.
+// signal, such as "SIGTERM", in Text. A SIGTSTP from outside is a quit
+// signal too: a session never stops. The ctrl-z key is just a key.
 type Event struct {
 	Kind  EventKind
 	Text  string
@@ -212,7 +212,7 @@ func (t *Term) readInput(fds []unix.PollFd, ms int) (idle bool, err error) {
 }
 
 // pending returns what the waker has to report, in this order: a quit, a
-// stop, a resize or resume, a Wake.
+// resize, a Wake.
 func (t *Term) pending() (Event, bool) {
 	if t.waker == nil {
 		return Event{}, false
@@ -220,20 +220,11 @@ func (t *Term) pending() (Event, bool) {
 	if t.waker.take(wakeQuit) {
 		return Event{Kind: EventQuit, Text: unix.SignalName(unix.Signal(t.quit.Load()))}, true
 	}
-	if t.waker.take(wakeStop) {
-		return key("ctrl-z"), true
-	}
-	resized, resumed := t.waker.take(wakeResize), t.waker.take(wakeResume)
-	if resized || resumed {
-		// A real SIGWINCH always repaints: even at the same size, a
-		// shrink and grow may have damaged the screen. The event Stop
-		// sends after a resume repaints only on a new size: resuming has
-		// already repainted.
-		w, h := t.width, t.height
+	if t.waker.take(wakeResize) {
+		// Repaint even at the same size: a shrink and grow may have
+		// damaged the screen.
 		t.refreshSize()
-		if resized || t.width != w || t.height != h {
-			t.prev = nil
-		}
+		t.prev = nil
 		return Event{Kind: EventResize}, true
 	}
 	if t.waker.take(wakeCall) {
@@ -287,10 +278,9 @@ func (t *Term) resetInput() {
 	t.ready = nil
 }
 
-// interruptInput is called when another program gets the terminal. Keys
-// read but not yet reported are dropped, as stale; a handoff can come
-// while they wait, since the key that starts it (ctrl-z) is decoded
-// first. But paste framing among them is kept, so a paste's rest is not
+// interruptInput is called when Run gives the terminal to a command.
+// Keys read but not yet reported are dropped, as stale; a handoff can come
+// while they wait, since the key that starts it is decoded first. But paste framing among them is kept, so a paste's rest is not
 // taken as keys when the session resumes: see dropKeys. A paste open
 // across the handoff ends lossy, since the other program may have read
 // part of it.

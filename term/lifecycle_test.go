@@ -1,6 +1,7 @@
 package term
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,31 +24,26 @@ func TestMain(m *testing.M) {
 		helperSaturate()
 	case "mouse":
 		helperMouse()
-	case "suspend":
-		helperSuspend()
-	case "stop":
-		helperStop()
+	case "runsleep":
+		helperRunSleep()
+	case "tstp":
+		helperTSTP()
 	case "run":
 		helperRun()
 	case "command":
 		helperCommand()
 	case "ttou":
 		helperTTOU()
-	case "sibling":
-		helperSibling()
-		os.Exit(0)
-	case "runlaunch":
-		helperRunLaunch(os.Getenv("BELGI_CASE"))
-	case "runvanish":
-		helperRunVanish()
+	case "runstop":
+		helperRunStop()
 	case "stall", "stall-stuck":
 		helperStall(os.Getenv("BELGI_HELPER") == "stall-stuck")
 	}
 	os.Exit(m.Run())
 }
 
-// helperOpen exits 3 if Open was interrupted, 4 on another error, 5 if
-// it opened.
+// helperOpen exits 3 if Open was interrupted, 6 if it refused to run in
+// the background, 4 on another error, 5 if it opened.
 func helperOpen() {
 	t, err := Open()
 	switch {
@@ -56,6 +52,8 @@ func helperOpen() {
 		os.Exit(5)
 	case strings.Contains(err.Error(), ErrInterrupted.Error()):
 		os.Exit(3)
+	case errors.Is(err, ErrBackground):
+		os.Exit(6)
 	default:
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(4)

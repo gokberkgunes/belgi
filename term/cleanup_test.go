@@ -61,7 +61,7 @@ func TestQuitAbortsStalledDraw(t *testing.T) {
 	}
 }
 
-// A forced exit while Suspend has handed the terminal to another
+// A forced exit while Run has handed the terminal to another
 // program leaves the terminal alone: it is that program's.
 func TestForcedExitDuringHandoffLeavesTerminal(t *testing.T) {
 	r, w := pipePair(t)
@@ -291,8 +291,8 @@ func TestFailedCloseEndsSession(t *testing.T) {
 	if _, err := tm.Next(time.Millisecond); err == nil {
 		t.Error("Next on a closed session")
 	}
-	if err := tm.Suspend(func() error { return nil }); err == nil {
-		t.Error("Suspend on a closed session")
+	if err := tm.Run(exec.Command("true")); err == nil {
+		t.Error("Run on a closed session")
 	}
 	// These numbers now refer to a working terminal and an unrelated pipe.
 	if err := unix.Dup2(tty, in); err != nil {

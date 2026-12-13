@@ -15,14 +15,15 @@ import (
 	"golang.org/x/term"
 )
 
-// helperSuspend opens a session, runs a child with Run that says
-// CHILD-UP and sleeps, then reports whether a quit arrived afterwards.
-func helperSuspend() {
+// helperRunSleep opens a session and runs a child with Run that says
+// CHILD-UP, says CHILD-CONT each time it is continued, and runs until
+// it is ended. Then it reports whether a quit arrived.
+func helperRunSleep() {
 	t, err := Open()
 	if err != nil {
 		os.Exit(4)
 	}
-	cmd := exec.Command("sh", "-c", "echo CHILD-UP; exec sleep 30")
+	cmd := exec.Command("sh", "-c", "echo CHILD-UP; trap 'echo CHILD-CONT' CONT; while :; do sleep 0.1; done")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	err = t.Run(cmd)
 	ev, _ := t.Next(1500 * time.Millisecond)
@@ -44,10 +45,9 @@ func helperMouse() {
 	if err := t.Mouse(true); err != nil {
 		os.Exit(5)
 	}
-	if err := t.Suspend(func() error {
-		fmt.Print("HANDOFF")
-		return nil
-	}); err != nil {
+	cmd := exec.Command("printf", "HANDOFF")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := t.Run(cmd); err != nil {
 		os.Exit(6)
 	}
 	fmt.Print("RESUMED")
@@ -79,7 +79,7 @@ func TestMouseToggle(t *testing.T) {
 	}
 }
 
-func TestMouseSuspend(t *testing.T) {
+func TestMouseRun(t *testing.T) {
 	sh := startShell(t)
 	sh.send(fmt.Sprintf("BELGI_HELPER=mouse %s -test.run='^$'\n", os.Args[0]))
 	expect := func(want string) {
@@ -165,21 +165,22 @@ func (s *shell) expect(text string, wait time.Duration) bool {
 	}
 }
 
-// M1 and RECHECK-2 D: Ctrl-Z while a program run with Run has the
-// terminal stops both, and the shell gets the terminal back; fg resumes
-// them. Ctrl-C then ends only the program: the session doesn't quit.
-func TestJobControlDuringRun(t *testing.T) {
+// There is no job control: ctrl-z in a command run with Run stops it,
+// and Run resumes it at once, so the shell never gets the terminal and
+// nothing is left stopped. Ctrl-C then ends only the command.
+func TestRunResumesStoppedCommand(t *testing.T) {
 	sh := startShell(t)
-	sh.send(fmt.Sprintf("BELGI_HELPER=suspend %s -test.run='^$'\n", os.Args[0]))
+	sh.send(fmt.Sprintf("BELGI_HELPER=runsleep %s -test.run='^$'\n", os.Args[0]))
 	if !sh.expect("CHILD-UP", 5*time.Second) {
 		t.Fatal("the child did not start")
 	}
 	sh.send("\x1a")
-	if !sh.expect("PROMPT> ", 3*time.Second) {
-		t.Fatal("ctrl-z in the child did not give the shell the terminal back")
+	if !sh.expect("CHILD-CONT", 3*time.Second) {
+		t.Fatalf("ctrl-z left the child stopped: %q", sh.out.String())
 	}
-	sh.send("fg\n")
-	time.Sleep(300 * time.Millisecond)
+	if strings.Contains(sh.skipped, "PROMPT> ") {
+		t.Fatalf("ctrl-z gave the shell the terminal: %q", sh.skipped)
+	}
 	sh.send("\x03")
 	if !sh.expect("HELPER-ALIVE", 5*time.Second) {
 		t.Fatalf("ctrl-c in the child should end only the child; output: %q", sh.out.String())
@@ -189,136 +190,50 @@ func TestJobControlDuringRun(t *testing.T) {
 	}
 }
 
-// helperStop is a session that stops on ctrl-z and ends on q.
-func helperStop() {
-	fmt.Println("HELPER-UP")
+// A session refuses to start in the background, so it can't take the
+// terminal from the shell.
+func TestOpenRefusesBackground(t *testing.T) {
+	sh := startShell(t)
+	// The marker is computed, so bash echoing the command line can't be
+	// mistaken for its output.
+	sh.send(fmt.Sprintf("BELGI_HELPER=open %s -test.run='^$' & wait $!; echo EXIT-$(($? + 1000))\n", os.Args[0]))
+	if !sh.expect("EXIT-1006", 5*time.Second) {
+		t.Fatalf("want Open to fail with ErrBackground (exit 6): %q", sh.out.String())
+	}
+	if strings.Contains(sh.skipped, "\x1b[?1049h") {
+		t.Fatalf("the session took the terminal from the background: %q", sh.skipped)
+	}
+}
+
+// helperTSTP opens a session and reports the first event it gets.
+func helperTSTP() {
 	t, err := Open()
 	if err != nil {
 		os.Exit(4)
 	}
-	for {
-		ev, err := t.Next(0)
-		if err != nil {
-			os.Exit(5)
-		}
-		switch {
-		case ev.Text == "ctrl-z":
-			t.Stop()
-		case ev.Text == "q":
-			t.Close()
-			fmt.Println("HELPER-DONE")
-			os.Exit(0)
-		}
-	}
+	fmt.Println("READY")
+	ev, _ := t.Next(5 * time.Second)
+	t.Close()
+	fmt.Printf("EVENT quit=%v %s\n", ev.Kind == EventQuit, ev.Text)
+	os.Exit(0)
 }
 
-// R3: a stopped session resumed without the terminal (bg, or a bare
-// kill -CONT) must not take the terminal from the shell: it stops again
-// until fg gives it the terminal. (Raw mode can't be checked from here:
-// bash's readline turns echo and canonical mode off at its prompt too.)
-func TestResumeWithoutTerminalStopsAgain(t *testing.T) {
-	sh := startShell(t)
-	// SIGTTOU ignored, as some parents leave it: then the kernel no
-	// longer stops a background process that changes the terminal, and
-	// only the session's own check keeps it from taking raw mode.
-	sh.send(fmt.Sprintf("(trap '' TTOU; BELGI_HELPER=stop exec %s -test.run='^$')\n", os.Args[0]))
-	if !sh.expect("HELPER-UP", 5*time.Second) {
-		t.Fatal("the helper did not start")
+// A SIGTSTP from outside doesn't stop the session, which would leave the
+// terminal raw: it is a quit. waitHelper fails on any stop.
+func TestTSTPQuits(t *testing.T) {
+	sh, cmd, before := startHelper(t, "tstp")
+	if !sh.expect("READY", 5*time.Second) {
+		t.Fatalf("the helper did not start: %q", sh.out.String())
 	}
-	time.Sleep(300 * time.Millisecond) // let it open the session
-	sh.send("\x1a")
-	if !sh.expect("PROMPT> ", 3*time.Second) {
-		t.Fatalf("ctrl-z did not give the shell the terminal back: %q", sh.out.String())
+	unix.Kill(cmd.Process.Pid, unix.SIGTSTP)
+	if !sh.expect("EVENT quit=true SIGTSTP", 5*time.Second) {
+		t.Fatalf("want EventQuit for SIGTSTP: %q", sh.out.String())
 	}
-	for _, resume := range []string{"kill -CONT %1", "bg"} {
-		// The marker is computed, so bash echoing the command line
-		// can't be mistaken for its output.
-		sh.send(resume + "; sleep 0.5; jobs; echo END-$((40+2))\n")
-		if !sh.expect("END-42", 5*time.Second) {
-			t.Fatalf("after %q: no output", resume)
-		}
-		out := sh.skipped
-		if strings.Contains(out, "\x1b[?1049h") {
-			t.Fatalf("after %q the helper took the terminal from the background: %q", resume, out)
-		}
-		if !strings.Contains(out, "Stopped") {
-			t.Fatalf("after %q the helper should be stopped again: %q", resume, out)
-		}
-		sh.expect("PROMPT> ", 3*time.Second)
+	if code := waitHelper(t, sh, cmd); code != 0 {
+		t.Fatalf("helper exit %d", code)
 	}
-	sh.send("fg\n")
-	time.Sleep(500 * time.Millisecond)
-	sh.send("q")
-	if !sh.expect("HELPER-DONE", 5*time.Second) {
-		t.Fatalf("after fg, q did not end the helper: %q", sh.out.String())
-	}
-}
-
-// RECHECK 6: Ctrl-Z while the terminal isn't reading. The screen reset on
-// the way out can't be written, but that is only the screen: the session
-// must still stop, and resume and work once output flows again.
-func TestStopWithOutputPaused(t *testing.T) {
-	master, slave := openPty(t)
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "BELGI_HELPER=stop")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	defer unix.Kill(pid, unix.SIGKILL)
-	// Wait4 here rather than cmd.Wait: stops must be seen too.
-	wait := func(want func(unix.WaitStatus) bool, d time.Duration) (unix.WaitStatus, bool) {
-		var ws unix.WaitStatus
-		for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
-			if p, _ := unix.Wait4(pid, &ws, unix.WUNTRACED|unix.WNOHANG, nil); p == pid && want(ws) {
-				return ws, true
-			}
-		}
-		return ws, false
-	}
-	drain := func() { // read what the helper wrote, so the pty doesn't fill
-		fds := []unix.PollFd{{Fd: int32(master.Fd()), Events: unix.POLLIN}}
-		buf := make([]byte, 4096)
-		for {
-			if n, _ := unix.Poll(fds, 20); n <= 0 {
-				return
-			}
-			if n, _ := unix.Read(int(master.Fd()), buf); n <= 0 {
-				return
-			}
-		}
-	}
-	for end := time.Now().Add(5 * time.Second); !raw(t, slave); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("the helper never took the terminal")
-		}
-		drain()
-	}
-	drain()
-	unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOOFF)
-	unix.Write(int(master.Fd()), []byte("\x1a"))
-	if _, ok := wait(func(ws unix.WaitStatus) bool { return ws.Stopped() }, 3*time.Second); !ok {
-		unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON)
-		t.Fatal("ctrl-z with output paused did not stop the session")
-	}
-	if raw(t, slave) {
-		t.Error("stopped, but the terminal settings were not restored")
-	}
-	unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON)
-	drain()
-	unix.Kill(pid, unix.SIGCONT)
-	for end := time.Now().Add(3 * time.Second); !raw(t, slave); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("the session did not take the terminal back after resuming")
-		}
-		drain()
-	}
-	unix.Write(int(master.Fd()), []byte("q"))
-	ws, ok := wait(func(ws unix.WaitStatus) bool { return ws.Exited() }, 3*time.Second)
-	if !ok || ws.ExitStatus() != 0 {
-		t.Fatalf("after resuming, q did not end the session cleanly: %v (exited %v)", ws, ok)
+	if after, err := unix.IoctlGetTermios(int(sh.slave.Fd()), unix.TCGETS); err != nil || *after != *before {
+		t.Fatalf("terminal not restored (%v)", err)
 	}
 }
 

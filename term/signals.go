@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"os/signal"
-	"runtime"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -12,17 +11,19 @@ import (
 )
 
 // quitSignals end a session: the first makes Next return EventQuit, a
-// second restores the terminal and exits.
-var quitSignals = []os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT, unix.SIGQUIT}
+// second restores the terminal and exits. SIGTSTP is one of them: a
+// session doesn't stop, since a stopped program would leave the terminal
+// raw, so a request to stop it is taken as a request to end.
+var quitSignals = []os.Signal{unix.SIGTERM, unix.SIGHUP, unix.SIGINT, unix.SIGQUIT, unix.SIGTSTP}
 
-// watchSignals starts a watcher per kind of signal, each with its own
-// channel. Go drops a signal when its channel is full, so a flood of
+// watchSignals starts a watcher for resizes and one for quit signals,
+// each with its own channel. Go drops a signal when its channel is full, so a flood of
 // resizes must not share a channel with quit signals. Signals of one kind
 // can still merge, as Unix merges them anyway: one redraw serves many
 // resizes, and quit signals have room for a first and a second.
 func (t *Term) watchSignals() {
-	t.sigChans = []chan os.Signal{make(chan os.Signal, 1), make(chan os.Signal, 1), make(chan os.Signal, 4)}
-	for i, sigs := range [][]os.Signal{{unix.SIGWINCH}, {unix.SIGTSTP}, quitSignals} {
+	t.sigChans = []chan os.Signal{make(chan os.Signal, 1), make(chan os.Signal, 4)}
+	for i, sigs := range [][]os.Signal{{unix.SIGWINCH}, quitSignals} {
 		signal.Notify(t.sigChans[i], sigs...)
 	}
 	for _, c := range t.sigChans {
@@ -52,20 +53,13 @@ func (t *Term) watch(signals <-chan os.Signal) {
 		switch sig {
 		case unix.SIGWINCH:
 			t.waker.wake(wakeResize)
-		case unix.SIGTSTP:
-			if t.handingOff.Load() {
-				stopSelf() // with the program Suspend runs, as the shell expects
-				continue
-			}
-			t.waker.wake(wakeStop)
 		default:
 			if t.closed.Load() {
 				continue // closing anyway; a stale signal must not exit
 			}
+			// Not from the keyboard: in raw mode it sends none, and while
+			// Run hands the terminal over, they go to the command's group.
 			s := sig.(unix.Signal)
-			if t.handingOff.Load() && (s == unix.SIGINT || s == unix.SIGQUIT) {
-				continue // the keyboard's, for the program Suspend runs
-			}
 			if !t.quit.CompareAndSwap(0, int32(s)) {
 				t.forceExit(s)
 				continue
@@ -87,8 +81,8 @@ func (t *Term) forceExit(sig unix.Signal) {
 		return // Close restores the terminal, and the program is ending
 	}
 	if t.handingOff.Load() {
-		// The terminal belongs to the program Suspend runs: resetting
-		// it would break that program, which goes on running.
+		// The terminal belongs to the command Run runs: resetting it
+		// would break that command, which goes on running.
 		t.exit(128 + int(sig))
 		return
 	}
@@ -111,47 +105,6 @@ func (t *Term) forceExit(sig unix.Signal) {
 	_, _ = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte("\x18" + resetSequence))
 	cancel()
 	t.exit(128 + int(sig))
-}
-
-// Stop restores the terminal and stops the process, as Ctrl-Z does in a
-// shell. It returns after the shell resumes the process with fg, and then
-// Next reports EventResize so the application redraws. Bind it to the
-// "ctrl-z" key: a SIGTSTP from outside also arrives as that key.
-func (t *Term) Stop() error {
-	err := t.Suspend(stopSelf)
-	if t.waker != nil {
-		t.waker.wake(wakeResume)
-	}
-	return err
-}
-
-// stopSelf stops the process until a SIGCONT. It stops this thread
-// directly, so that the process cannot resume raw mode on another thread
-// before the stop takes effect.
-func stopSelf() error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	return unix.Tgkill(unix.Getpid(), unix.Gettid(), unix.SIGSTOP)
-}
-
-// waitForeground stops the process until its process group owns the
-// terminal. A shell's bg, or a bare kill -CONT, resumes a stopped job
-// without giving it the terminal; it must not take raw mode then. A
-// terminal that is not the controlling one (ENOTTY) has no jobs to wait
-// for.
-func (t *Term) waitForeground() error {
-	for {
-		fg, err := t.foreground()
-		if err == unix.ENOTTY || err == nil && fg == unix.Getpgrp() {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := stopSelf(); err != nil {
-			return err
-		}
-	}
 }
 
 // quitPending reports whether a quit signal has arrived.

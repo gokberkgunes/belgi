@@ -10,18 +10,20 @@ slice of styled lines that you build and hand to `Draw`.
 
 ## Features
 
-- Raw mode and the alternate screen, restored on exit, on a crash
-  signal and when the program is stopped.
+- Raw mode and the alternate screen, restored on exit and on a crash
+  signal.
 - Incremental rendering: `Draw` writes only the cells that changed.
 - Styled text: bold, dim, italic, underline, with 256-color and 24-bit
   colors.
 - Key, resize, focus, paste, timeout and wake events from one `Next` call.
 - Opt-in mouse presses, releases, wheel scrolling, drags and motion.
 - Bracketed paste: a paste arrives whole, and its text never runs as keys.
-- Job control: ctrl-z, `fg`, and running an editor or pager in the
-  terminal as its own foreground job.
-- Quit signals (SIGTERM, SIGHUP, SIGINT, SIGQUIT) arrive as events, so
-  the program can save before it exits.
+- Running an editor or pager on the terminal as its own foreground job,
+  so ctrl-c reaches it alone.
+- Quit signals (SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP) arrive as
+  events, so the program can save before it exits.
+- No job control: a session never stops and never runs in the
+  background, so the terminal can't be left raw.
 - Unicode widths: combining marks, CJK and emoji measured glyph by glyph.
 - Widgets: bordered one- and two-pane frames, a scrolling list cursor
   with vi keys, a one-line text editor, and helpers to clip, pad and wrap.
@@ -31,7 +33,7 @@ slice of styled lines that you build and hand to `Draw`.
 
 | Package | What it does |
 | --- | --- |
-| [`term`](https://pkg.go.dev/github.com/gokberkgunes/belgi/term) | The terminal session: input events, drawing, styles, colors, signals, job control, text widths. |
+| [`term`](https://pkg.go.dev/github.com/gokberkgunes/belgi/term) | The terminal session: input events, drawing, styles, colors, signals, running commands, text widths. |
 | [`widget`](https://pkg.go.dev/github.com/gokberkgunes/belgi/widget) | Layout and input on top of `term`: `Frame`, `Cursor`, `Editor`, `Fit`, `Clip`, `Spread`, `Wrap`. |
 
 ## Install
@@ -86,10 +88,6 @@ func run() error {
 			return nil
 		case ev.Kind == term.EventKey && (ev.Text == "q" || ev.Text == "ctrl-c"):
 			return nil
-		case ev.Kind == term.EventKey && ev.Text == "ctrl-z":
-			if err := screen.Stop(); err != nil {
-				return err
-			}
 		}
 	}
 }
@@ -175,8 +173,8 @@ if ev.Kind == term.EventMouse {
 }
 ```
 
-Call `screen.Mouse(false)` to stop reports. The session automatically
-pauses reporting during a handoff and restores it on resume.
+Call `screen.Mouse(false)` to stop reports. While `Run`'s command has
+the terminal, reporting is off; it comes back on after.
 
 ### Two panes
 
@@ -240,8 +238,9 @@ prompt can refuse a paste that had line breaks or was cut.
 ### Running an editor
 
 `Run` hands the terminal to another program and takes it back when it
-ends. The program runs as its own foreground job, as a shell runs it:
-ctrl-c reaches the editor alone, and ctrl-z stops both until `fg`.
+ends. The program runs as its own foreground job, as a shell runs it, so
+ctrl-c reaches the editor alone. If the editor stops itself, as on
+ctrl-z, `Run` resumes it at once.
 
 ```go
 cmd := exec.Command(os.Getenv("EDITOR"), path)
@@ -251,9 +250,6 @@ if err := screen.Run(cmd); err != nil {
 }
 // The next Draw repaints the whole screen.
 ```
-
-For other work done with the terminal handed back, such as printing to
-the shell, use `Suspend(func() error)`.
 
 ### Background work
 
@@ -320,9 +316,10 @@ argument of `Draw` is the background for the whole screen.
   restores the terminal and exits with status 128 plus the signal number,
   in case the program is stuck. A quit signal during `Open` undoes the
   setup and returns `ErrInterrupted`.
-- **Stopping.** Bind `ctrl-z` to `Stop`. A SIGTSTP from outside arrives as
-  the same key. If the shell resumes the program in the background, it
-  stops again rather than take the terminal from the shell.
+- **No stopping.** A stopped program would leave the terminal raw, so a
+  session never stops. The ctrl-z key is an ordinary key, and a SIGTSTP
+  from outside is a quit signal. `Open` returns `ErrBackground` when the
+  program runs in the background, as after `prog &`.
 - **Errors while drawing.** After a failed `Draw`, the next one repaints
   everything. When a quit is pending and the terminal has stopped
   reading, `Draw` returns `ErrInterrupted` instead of blocking.

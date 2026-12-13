@@ -21,12 +21,18 @@ var errInactive = errors.New("belgi: terminal is inactive")
 // ErrInterrupted is returned by Open when a quit signal arrived first.
 var ErrInterrupted = errors.New("belgi: interrupted by a quit signal")
 
+// ErrBackground is returned by Open when the program runs in the
+// background, as after "prog &": the terminal belongs to another job.
+var ErrBackground = errors.New("belgi: running in the background")
+
 // Term is a terminal session using standard input and output. Call its
 // methods from a single goroutine, except Wake. Use Open to start a session.
 //
-// A session catches SIGTERM, SIGHUP, SIGINT and SIGQUIT. The first makes
-// Next return EventQuit, so the application can save and Close. A second
-// restores the terminal and exits with status 128 plus the signal number.
+// A session catches SIGTERM, SIGHUP, SIGINT, SIGQUIT and SIGTSTP. The
+// first makes Next return EventQuit, so the application can save and
+// Close. A second restores the terminal and exits with status 128 plus
+// the signal number. A session never stops, and never runs in the
+// background.
 type Term struct {
 	in, outFD  int
 	ownsOut    bool
@@ -40,7 +46,7 @@ type Term struct {
 	quit       atomic.Int32 // the first quit signal, 0 for none
 	cancel     context.CancelFunc
 	opening    atomic.Bool    // Open has not finished
-	handingOff atomic.Bool    // Suspend has given the terminal away
+	handingOff atomic.Bool    // Run has given the terminal to a command
 	watchers   sync.WaitGroup // the watchers, done once their channels close
 	exit       func(int)      // os.Exit; tests replace it
 
@@ -122,7 +128,7 @@ func OpenContext(ctx context.Context) (*Term, error) {
 }
 
 func (t *Term) enter() error {
-	if err := t.waitForeground(); err != nil {
+	if err := t.checkForeground(); err != nil {
 		return err
 	}
 	old, err := term.MakeRaw(t.in)
@@ -236,44 +242,24 @@ func closeOwned(fd int, owned bool) error {
 	return unix.Close(fd)
 }
 
-// Suspend restores the terminal while fn runs, then resumes the session.
-// The next draw repaints the entire screen. fn may only use Mouse and Wake.
-//
-// While fn runs, keyboard signals belong to whatever program fn starts,
-// as with a program run from a shell. Ctrl-Z stops this process together
-// with it, so the shell gets the terminal back and fg resumes both.
-// Ctrl-C and Ctrl-\ reach the program only; the session ignores them.
-// SIGTERM and SIGHUP still count as quit signals. A program fn starts
-// shares this process group, though, so a ctrl-c that ends it just as fn
-// returns can still be counted as a quit: to run a command, use Run.
-func (t *Term) Suspend(fn func() error) (err error) {
-	if t.old == nil {
-		return errInactive
+// checkForeground returns ErrBackground unless this program's process
+// group owns the terminal. A terminal that is not the controlling one
+// (ENOTTY) has no jobs, so any program may use it.
+func (t *Term) checkForeground() error {
+	fg, err := t.foreground()
+	switch {
+	case err == unix.ENOTTY:
+		return nil
+	case err != nil:
+		return err
+	case fg != unix.Getpgrp():
+		return ErrBackground
 	}
-	// Only failing to restore the settings stops the handoff; the
-	// session is then still active. A screen reset that couldn't be
-	// written is not worth stranding the user over.
-	if restore, _ := t.leave(); restore != nil {
-		return restore
-	}
-	t.handOff(true)
-	defer func() {
-		t.handOff(false)
-		err = errors.Join(err, t.enter())
-	}()
-	return fn()
+	return nil
 }
 
-// handOff gives the keyboard signals to another program, or takes them
-// back. While handed off, the watcher stops this process on SIGTSTP and
-// drops SIGINT and SIGQUIT. The signals stay caught rather than ignored
-// or reset: an ignored signal would stay ignored in the programs fn
-// starts, and Go's runtime doesn't restore SIGTSTP's default stop after
-// signal.Stop, so the stop has to be done by hand.
-func (t *Term) handOff(on bool) { t.handingOff.Store(on) }
-
 // Size returns the terminal width and height in cells. It updates when Next
-// returns EventResize and when a suspended session resumes.
+// returns EventResize and after Run.
 func (t *Term) Size() (width, height int) { return t.width, t.height }
 
 // CellSize returns the width and height of a cell in pixels, or zeroes when

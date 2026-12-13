@@ -7,17 +7,16 @@ import (
 
 // Select SGR encoding (1006) before enabling any-event tracking (1003).
 // Stop tracking before reverting to the terminal's default encoding.
-// Stop, Suspend and Run turn reporting off while another program has
-// the terminal and restore the saved setting on return.
+// Run turns reporting off while the command has the terminal and
+// restores the setting on return.
 const (
 	mouseOn  = "\x1b[?1006h\x1b[?1003h"
 	mouseOff = "\x1b[?1003l\x1b[?1006l"
 )
 
 // Mouse enables or disables mouse reports. The default is off.
-// The setting survives Stop, Suspend and Run. Reporting is off while
-// another program has the terminal. Changes made during a handoff take
-// effect when the session resumes.
+// The setting survives Run, and reporting is off while Run's command
+// has the terminal.
 func (t *Term) Mouse(on bool) error {
 	t.mouseEnabled = on
 	if t.old == nil {

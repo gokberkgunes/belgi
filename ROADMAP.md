@@ -59,11 +59,17 @@ Vet, tests, race checks and benchmarks passed. Both packages matched the public 
 
 Use a temporary Go workspace pointing at this checkout. Leave the applications' module files and version pins unchanged.
 
-- [ ] Raf — PDF previews, resizing, filtering and editor handoff.
-- [ ] Yurt — passphrase entry, paste validation, external commands and background wake.
-- [ ] Gungen — calendar rendering, input and stalled-output recovery.
-- [ ] Isim — clipping, navigation and rename confirmations.
-- [ ] Build and test each consumer. Review compatibility before considering a patch release.
+- [x] Raf — PDF previews, resizing, filtering and editor handoff.
+- [x] Yurt — passphrase entry, paste validation, external commands and background wake.
+- [x] Gungen — calendar rendering, input and stalled-output recovery.
+- [x] Isim — clipping, navigation and rename confirmations.
+- [x] Build and test each consumer. Review compatibility before considering a patch release.
+
+**Phase 6 complete.** All four applications built against local Belgi at 32c9a99 in a temporary Go workspace. Vet, unit tests and race tests passed across all five modules. Belgi benchmarks passed. Checksums confirmed that all module files and version pins stayed unchanged, including Isim's v0.3.0 pin.
+
+Pseudo-terminal checks used isolated data. Raf emitted sixel previews before and after resizing, filtered papers and handed off to an editor command. Yurt redrew after a background Git check, ran an editor command, rejected a modified paste and kept test passphrase text hidden. Gungen discarded a queued quit after a forced output stall, switched between all four views and accepted a pasted filter. Isim clipped a narrow status line and handled navigation, cancellation and a confirmed rename of a temporary file.
+
+No compatibility blocker surfaced for a patch release. The sixel check verified the output stream only. Visual inspection on a sixel terminal remains a separate check.
 
 ## Verification for each phase
 

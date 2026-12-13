@@ -27,9 +27,13 @@ Vet, unit tests and race tests passed. A temporary comparison against c29323e pr
 
 ## 3. Organize input handling
 
-- [ ] Separate event delivery and timeouts (`input.go`), byte decoding (`decode.go`) and paste handling (`paste.go`). Keep mouse decoding in `mouse.go`.
-- [ ] Group related state and simplify partial-sequence deadlines and paste-marker checks.
-- [ ] Check split UTF-8, delayed Escape, malformed input, mouse reports, paste limits, interrupted pastes and queued events during handoff or discard.
+- [x] Separate event delivery and timeouts (`input.go`), byte decoding (`decode.go`) and paste handling (`paste.go`). Keep mouse decoding in `mouse.go`.
+- [x] Group related state and simplify partial-sequence deadlines and paste-marker checks.
+- [x] Check split UTF-8, delayed Escape, malformed input, mouse reports, paste limits, interrupted pastes and queued events during handoff or discard.
+
+**Phase 3 complete.** Event delivery stays in `input.go`. Byte decoding and partial-sequence deadlines live in `decode.go`. Paste handling lives in `paste.go`, with a shared helper for split markers. Input state now resets as one unit.
+
+A new test covers incomplete UTF-8 and delayed paste openers. A temporary comparison against 3735558 matched events, delays and buffered state across 100,000 generated steps. Public term documentation matched. Vet, tests, race checks and the existing benchmarks passed.
 
 ## 4. Clarify terminal lifecycle
 

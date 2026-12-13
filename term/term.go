@@ -65,15 +65,7 @@ type Term struct {
 	cursorShown          bool
 	shownRow, shownCol   int
 
-	input        []byte
-	partialUntil time.Time
-	pasting      bool
-	paste        []byte
-	pasteLossy   bool    // part of the paste was dropped
-	held         bool    // a partial paste opener waits, past inputDelay, for its next byte
-	ready        []Event // pastes completed while keys were dropped, for Next
-	escExpired   bool    // a lone Escape timed out: the rest of an opener may follow
-
+	inputState
 	mouseEnabled bool // enter restores the Mouse setting after a handoff
 }
 
@@ -184,7 +176,7 @@ func (t *Term) leaveFinal() error {
 	}
 	restore := term.Restore(t.in, t.old)
 	t.old = nil
-	t.resetInput()
+	t.inputState = inputState{}
 	var display error
 	if t.outFD >= 0 {
 		display = t.resetDisplay()

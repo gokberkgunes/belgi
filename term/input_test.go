@@ -3,6 +3,7 @@ package term
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDecode(t *testing.T) {
@@ -82,7 +83,7 @@ func TestDecode(t *testing.T) {
 }
 
 func TestReadPasteAcrossReads(t *testing.T) {
-	tm := Term{pasting: true, input: []byte("commands qx\n\x1b[20")}
+	tm := inputState{pasting: true, input: []byte("commands qx\n\x1b[20")}
 	if event := tm.readPaste(); event.Kind != 0 || string(tm.input) != "\x1b[20" {
 		t.Fatalf("partial paste yielded %+v with %q buffered", event, tm.input)
 	}
@@ -95,7 +96,7 @@ func TestReadPasteAcrossReads(t *testing.T) {
 
 func TestLargePaste(t *testing.T) {
 	text := strings.Repeat("a", 70<<10)
-	tm := Term{pasting: true, input: []byte(text + "\x1b[201~j")}
+	tm := inputState{pasting: true, input: []byte(text + "\x1b[201~j")}
 	event := tm.readPaste()
 	if event.Kind != EventPaste || event.Text != text[:64<<10] || !event.Lossy || string(tm.input) != "j" {
 		t.Fatalf("oversized paste yielded kind %v, length %d, lossy %v, suffix %q", event.Kind, len(event.Text), event.Lossy, tm.input)
@@ -113,10 +114,32 @@ func TestPasteEncoding(t *testing.T) {
 		{"\xc3", "", true}, // cut off at the closer
 		{"ok", "ok", false},
 	} {
-		tm := Term{pasting: true, input: []byte(c.in + "\x1b[201~")}
+		tm := inputState{pasting: true, input: []byte(c.in + "\x1b[201~")}
 		event := tm.readPaste()
 		if event.Kind != EventPaste || event.Text != c.want || event.Lossy != c.lossy {
 			t.Errorf("paste %q = %+v, want text %q, lossy %v", c.in, event, c.want, c.lossy)
 		}
 	}
+}
+
+func TestPartialInputDeadline(t *testing.T) {
+	var tm Term
+	now := time.Unix(1, 0)
+	check := func(chunk string, elapsed time.Duration, want Event, wait time.Duration) {
+		t.Helper()
+		tm.input = append(tm.input, chunk...)
+		got, pause := tm.decodeInput(now.Add(elapsed))
+		if got != want || pause != wait {
+			t.Fatalf("after %q at %s: got (%+v, %s), want (%+v, %s)", chunk, elapsed, got, pause, want, wait)
+		}
+	}
+	// A second fragment must not restart the timer.
+	check("\xe6", 0, Event{}, inputDelay)
+	check("\x97", time.Millisecond, Event{}, inputDelay-time.Millisecond)
+	check("", inputDelay, Event{Kind: EventInvalid}, 0)
+	check("日", inputDelay, key("日"), 0)
+	// A partial paste opener must survive that same deadline.
+	check("\x1b[20", inputDelay, Event{}, inputDelay)
+	check("", 2*inputDelay, Event{}, -1)
+	check("0~q"+pasteCloser, 3*inputDelay, Event{Kind: EventPaste, Text: "q"}, -1)
 }

@@ -1,16 +1,49 @@
 # belgi
 
-A Go library for building terminal interfaces with lf-style navigation. It
-targets Linux terminals.
+[![Go Reference](https://pkg.go.dev/badge/github.com/gokberkgunes/belgi.svg)](https://pkg.go.dev/github.com/gokberkgunes/belgi)
 
-- `github.com/gokberkgunes/belgi/term` handles raw mode, keys, bracketed paste, focus, resize,
-  terminal handoff, and incremental drawing of styled text. It also exposes
-  terminal capability queries and a way to place encoded sixel images.
-- `github.com/gokberkgunes/belgi/widget` provides styled line layout, one- and two-pane
-  frames, and a scrolling list cursor. Applications choose their own layouts,
-  bindings, and event loops.
+belgi is a small Go library for building terminal user interfaces on
+Linux, with lf-style navigation. It gives you the terminal and a few
+building blocks, and leaves the layout, key bindings and event loop to
+your program. There is no framework and no widget tree: each frame is a
+slice of styled lines that you build and hand to `Draw`.
 
-## Minimal program
+## Features
+
+- Raw mode and the alternate screen, restored on exit, on a crash
+  signal and when the program is stopped.
+- Incremental rendering: `Draw` writes only the cells that changed.
+- Styled text: bold, dim, italic, underline, with 256-color and 24-bit
+  colors.
+- Key, resize, focus, paste, timeout and wake events from one `Next` call.
+- Bracketed paste: a paste arrives whole, and its text never runs as keys.
+- Job control: ctrl-z, `fg`, and running an editor or pager in the
+  terminal as its own foreground job.
+- Quit signals (SIGTERM, SIGHUP, SIGINT, SIGQUIT) arrive as events, so
+  the program can save before it exits.
+- Unicode widths: combining marks, CJK and emoji measured glyph by glyph.
+- Widgets: bordered one- and two-pane frames, a scrolling list cursor
+  with vi keys, a one-line text editor, and helpers to clip, pad and wrap.
+- Sixel images and terminal capability queries.
+
+## Packages
+
+| Package | What it does |
+| --- | --- |
+| [`term`](https://pkg.go.dev/github.com/gokberkgunes/belgi/term) | The terminal session: input events, drawing, styles, colors, signals, job control, text widths. |
+| [`widget`](https://pkg.go.dev/github.com/gokberkgunes/belgi/widget) | Layout and input on top of `term`: `Frame`, `Cursor`, `Editor`, `Fit`, `Clip`, `Spread`, `Wrap`. |
+
+## Install
+
+```sh
+go get github.com/gokberkgunes/belgi@latest
+```
+
+belgi needs Go 1.26 or newer and a Linux terminal.
+
+## Quick start
+
+Open the terminal, draw a frame, and wait for a key:
 
 ```go
 package main
@@ -22,6 +55,12 @@ import (
 	"github.com/gokberkgunes/belgi/widget"
 )
 
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
 func run() error {
 	screen, err := term.Open()
 	if err != nil {
@@ -30,140 +69,256 @@ func run() error {
 	defer screen.Close()
 
 	for {
-		width, height := screen.Size()
-		title := term.Text("belgi", term.Style{Bold: true})
+		w, h := screen.Size()
+		title := term.Text("hello", term.Style{Bold: true})
 		body := []term.Line{term.Text("Press q to quit.", term.Plain)}
-		if _, err := screen.Draw(widget.Frame(width, height, 0, title, body, nil, term.Plain), 0); err != nil {
+		if _, err := screen.Draw(widget.Frame(w, h, 0, title, body, nil, term.Plain), 0); err != nil {
 			return err
 		}
-		event, err := screen.Next(0)
+
+		ev, err := screen.Next(0)
 		if err != nil {
 			return err
 		}
-		if event.Kind == term.EventKey && (event.Text == "q" || event.Text == "ctrl-c") {
+		switch {
+		case ev.Kind == term.EventQuit:
 			return nil
+		case ev.Kind == term.EventKey && (ev.Text == "q" || ev.Text == "ctrl-c"):
+			return nil
+		case ev.Kind == term.EventKey && ev.Text == "ctrl-z":
+			if err := screen.Stop(); err != nil {
+				return err
+			}
 		}
-	}
-}
-
-func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
 	}
 }
 ```
 
-For a list, use `Cursor.Move` to handle navigation and `Cursor.Visible` to get
-the interval to render. For an external editor, run it with
-`screen.Run(cmd)`, with the command's standard streams connected to the
-terminal (see "Signals and other programs" below).
+`Draw` takes the whole screen every time and sends only what changed, so
+a program can simply redraw after each event.
 
-## Signals and other programs
+## Examples
 
-Bind "ctrl-z" to `screen.Stop()` to return to the shell; a SIGTSTP from
-outside arrives as the same key. If the shell resumes the program without
-giving it the terminal (`bg`, or a bare `kill -CONT`), it stops again
-rather than take the terminal from the shell.
+### A scrolling list
 
-SIGTERM, SIGHUP, SIGINT and SIGQUIT make `Next` return `EventQuit`, so the
-program can save and close. A second one restores the terminal and exits
-with status 128 plus the signal number, in case the program is stuck.
-Signals are watched from the start of `Open`: a quit signal while it is
-still setting up makes it undo what it did and return `ErrInterrupted`.
-Once `Close` begins, quit signals are ignored. Unix merges signals of one
-kind that arrive close together, so count on a first and a second quit,
-not on the exact number.
+`Cursor` keeps the selection and the scroll position. `Move` handles
+`j`/`k`, the arrow keys, `g`/`G`, home/end, and `ctrl-d`/`ctrl-u` or page
+up and down for half a page. `Visible` returns the rows to draw.
 
-To run another program on the terminal, such as an editor, use
-`screen.Run(cmd)`. It runs the command as its own foreground job, as a
-shell does: ctrl-c and ctrl-\ reach the command alone, ctrl-z stops the
-command and this program together so the shell gets the terminal, and
-`fg` resumes both. SIGTERM and SIGHUP sent to this program still count as
-quits, and a forced exit then leaves the terminal alone, since the
-command owns it. When the command ends, `Run` restores the terminal
-settings from before it, also after a crash and without a controlling
-terminal. It takes the terminal back only from the command's group or a
-group that has ended: if another live job has taken it, `Run` leaves
-that job the terminal and its settings, and waits, stopped, until `fg`
-gives the terminal back. The same holds before the command starts: while
-another job has the terminal, `Run` changes no settings and starts
-nothing. Checking the foreground group and changing it
-are two system calls, so a job that takes the terminal between them can
-still lose it.
+```go
+items := []string{"alpha", "beta", "gamma" /* ... */}
+var cur widget.Cursor
+selected := term.Style{FG: term.Idx(0), BG: term.Idx(4)}
 
-`Suspend(fn)` is for anything else done while the terminal is handed
-back. It does the same for ctrl-z, and drops ctrl-c and ctrl-\ while fn
-runs, but a program fn starts shares this program's process group. A
-ctrl-c that kills it just as fn returns can then still be counted as a
-quit. `Run` doesn't have that race.
+for {
+	w, h := screen.Size()
+	rows := h - 2 // the frame's top and bottom border
 
-## Output errors
+	start, end := cur.Visible(len(items), rows)
+	var lines []term.Line
+	for i := start; i < end; i++ {
+		st := term.Plain
+		if i == cur.Index {
+			st = selected
+		}
+		lines = append(lines, widget.Fit(term.Text(items[i], st), w-2))
+	}
+	title := term.Text("items", term.Style{Bold: true})
+	if _, err := screen.Draw(widget.Frame(w, h, 0, title, lines, nil, term.Plain), 0); err != nil {
+		return err
+	}
 
-After `Draw` fails, the next `Draw` repaints the whole screen. Once a quit
-signal is pending, a `Draw` that would wait for a terminal that has
-stopped reading returns `ErrInterrupted`, so the program can close. When
-the terminal can't take any output at all, restoring its settings still
-works, but clearing the screen is best effort. A forced exit (the second
-quit signal) waits up to 200 ms for a frame being drawn, then writes its
-reset anyway, starting with CAN, which ends an escape sequence the frame
-left half written; on a terminal that ignores CAN, a stray character may
-remain. The same goes for the reset when another program is handed the
-terminal: a terminal that isn't reading doesn't stop the handoff.
+	ev, err := screen.Next(0)
+	if err != nil {
+		return err
+	}
+	if ev.Kind != term.EventKey {
+		continue
+	}
+	if cur.Move(ev.Text, len(items), rows) {
+		continue
+	}
+	switch ev.Text {
+	case "enter":
+		fmt.Println(items[cur.Index]) // printed after Close
+		return nil
+	case "q":
+		return nil
+	}
+}
+```
 
-## Input
+### Two panes
 
-Typed bytes that are not text arrive as `EventInvalid`, not as
-characters, so they can't silently change what is typed: bytes that are
-not UTF-8, NUL and C1 controls. A valid U+FFFD is an ordinary key.
+Give `Frame` a right pane and the width of the left one, as a file
+manager shows a list next to a preview:
 
-A paste arrives whole as one `EventPaste`, and nothing in it is ever
-taken for keys. Once its start marker has come, everything up to its end
-marker is the paste, however slow the link and even if another program
-takes the terminal meanwhile. `Lossy` marks a paste that lost something:
-bytes that were not UTF-8, text past 64 KiB, or a handoff in the middle.
-A terminal that never sends the end marker leaves the program waiting,
-with typed keys going into the paste; quit signals still end it. That is
-the price of never running pasted text as commands.
+```go
+w, h := screen.Size()
+left := []term.Line{term.Text("notes.txt", term.Plain)}
+right := []term.Line{term.Text("first line of notes.txt", term.Style{Dim: true})}
+frame := widget.Frame(w, h, w/3, term.Text("files", term.Plain), left, right, term.Plain)
+if _, err := screen.Draw(frame, 0); err != nil {
+	return err
+}
+```
 
-Keys read but not yet reported when another program takes the terminal
-(`Stop`, `Suspend`), or when `DiscardInput` drops what was typed during a
-stall, are dropped as stale, but paste text and markers among them are
-kept. So a paste survives a handoff or a discard, and none of its text
-becomes keys. A paste that is open across a handoff is marked `Lossy`,
-since the other program may have read part of it; pastes that were
-already complete are not. Up to 16 pastes completed while keys are
-dropped wait for `Next`; past that, the rest are dropped and the last
-one kept is marked `Lossy`. Each paste is read once and holds at most
-64 KiB, however long it is.
+`Frame` returns nil when the terminal is too small to draw it.
 
-A start marker split over two writes is held as long as it takes: from
-its second byte (`\e[`) on, nothing is reported until the next byte says
-whether it is a paste. Alt+[ therefore comes out only with the next key.
-A lone Escape can't be told from the Esc key, so it comes after 35 ms;
-if the rest of a start marker follows it, at any delay, the rest still
-starts a paste, so its text doesn't run as keys.
-`Editor.Paste` reports whether the text went in unchanged, so a passphrase
-prompt can refuse anything else.
+### Text input
 
-When a background task finishes, call `screen.Wake()` from its goroutine:
-`Next` returns `EventWake`, and the loop redraws. `Wake` is the only method
-that is safe to call from another goroutine. For text, `Clip` fits a line
-and marks a cut with "…", and `Wrap` breaks a string into lines at spaces.
+`Editor` is a one-line input. It handles left/right, home/end
+(`ctrl-a`/`ctrl-e`), backspace, delete, `ctrl-u`, `ctrl-w` and `ctrl-k`,
+and leaves enter, esc and tab to you. Show the terminal's own cursor
+where `Line` says it is.
 
-For text input, feed keys and pastes to a `widget.Editor`. `Line` returns
-the visible text and the cursor's column; pass that position to
-`screen.ShowCursor` so the terminal draws its own cursor there.
+```go
+var input widget.Editor
+input.Limit = 256 // runes, 0 for no limit
 
-## Characters and widths
+for {
+	w, h := screen.Size()
+	text, col := input.Line(w - 8)
+	prompt := append(term.Text("search: ", term.Style{Bold: true}), text...)
+	screen.ShowCursor(h-1, 8+col)
+	if _, err := screen.Draw(append(make([]term.Line, h-1), prompt), 0); err != nil {
+		return err
+	}
 
-belgi measures text glyph by glyph: a character with the combining marks
-after it (such as e and an accent), or a character followed by the emoji
-presentation selector U+FE0F. CJK and the common emoji are two cells wide.
-The editor's cursor, backspace, `Cut`, `Wrap` and `Width` all use these
-rules. Some sequences a reader sees as one character are treated as their
-parts: an emoji with a skin-tone modifier (backspace on 👍🏽 leaves 👍),
-emoji joined with U+200D, flags and keycaps. Terminals also disagree on
-the width of some of these, so no table can match every terminal.
+	ev, err := screen.Next(0)
+	if err != nil {
+		return err
+	}
+	switch {
+	case ev.Kind == term.EventPaste:
+		input.Paste(ev.Text)
+	case ev.Kind == term.EventKey && ev.Text == "enter":
+		screen.HideCursor()
+		return search(input.Text())
+	case ev.Kind == term.EventKey && ev.Text == "esc":
+		screen.HideCursor()
+		return nil
+	case ev.Kind == term.EventKey:
+		input.Key(ev.Text)
+	}
+}
+```
 
-The terminal renderer and width tables are based on the code shared by yurt
-and raf. Run `go test ./...` to check the library.
+`Paste` reports whether the text went in unchanged, so a passphrase
+prompt can refuse a paste that had line breaks or was cut.
+
+### Running an editor
+
+`Run` hands the terminal to another program and takes it back when it
+ends. The program runs as its own foreground job, as a shell runs it:
+ctrl-c reaches the editor alone, and ctrl-z stops both until `fg`.
+
+```go
+cmd := exec.Command(os.Getenv("EDITOR"), path)
+cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+if err := screen.Run(cmd); err != nil {
+	return err
+}
+// The next Draw repaints the whole screen.
+```
+
+For other work done with the terminal handed back, such as printing to
+the shell, use `Suspend(func() error)`.
+
+### Background work
+
+`Wake` is the one method that is safe to call from another goroutine. It
+makes `Next` return `EventWake`, so the loop can redraw with the result.
+
+```go
+results := make(chan string, 1)
+go func() {
+	results <- slowLookup()
+	screen.Wake()
+}()
+
+for {
+	// draw ...
+	ev, err := screen.Next(0)
+	if err != nil {
+		return err
+	}
+	if ev.Kind == term.EventWake {
+		status = <-results
+	}
+}
+```
+
+`Next(d)` with a positive duration returns `EventTimeout` after `d`, for
+a clock or a spinner.
+
+### Styles and colors
+
+```go
+title := term.Line{
+	{Text: "belgi ", St: term.Style{Bold: true, FG: term.Hex("#88c0d0")}},
+	{Text: "v0.3.0", St: term.Style{Dim: true}},
+}
+footer := widget.Spread(term.Text("12 files", term.Plain), term.Text("3/12", term.Plain), w)
+```
+
+Colors are `term.Idx(n)` for the terminal's 256-color table (0 to 15
+follow its theme), `term.RGB(r, g, b)` or `term.Hex("#rrggbb")` for 24-bit
+color, and the zero `Color` for the terminal's default. The second
+argument of `Draw` is the background for the whole screen.
+
+## Events
+
+`Next` returns one `term.Event`:
+
+| Kind | Meaning |
+| --- | --- |
+| `EventKey` | A key. `Text` is the character, or a name: `enter`, `esc`, `tab`, `shift-tab`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `ctrl-a` to `ctrl-z`. |
+| `EventPaste` | A bracketed paste, whole, in `Text` (up to 64 KiB). `Lossy` marks one that lost bytes. |
+| `EventResize` | The terminal changed size. `Size` already has the new size. |
+| `EventFocusIn`, `EventFocusOut` | The terminal window gained or lost focus. |
+| `EventTimeout` | The wait given to `Next` passed. |
+| `EventWake` | Another goroutine called `Wake`. |
+| `EventQuit` | A quit signal. `Text` names it, such as `SIGTERM`. |
+| `EventInvalid` | Typed bytes that are not text (not UTF-8, NUL, C1 controls). They never arrive as characters. |
+| `EventDeviceAttributes`, `EventCellSize` | Replies to `Probe`. |
+
+## Behavior
+
+- **Quitting.** The first quit signal arrives as `EventQuit`. A second one
+  restores the terminal and exits with status 128 plus the signal number,
+  in case the program is stuck. A quit signal during `Open` undoes the
+  setup and returns `ErrInterrupted`.
+- **Stopping.** Bind `ctrl-z` to `Stop`. A SIGTSTP from outside arrives as
+  the same key. If the shell resumes the program in the background, it
+  stops again rather than take the terminal from the shell.
+- **Errors while drawing.** After a failed `Draw`, the next one repaints
+  everything. When a quit is pending and the terminal has stopped
+  reading, `Draw` returns `ErrInterrupted` instead of blocking.
+- **Esc.** A lone Escape is reported after 35 ms, since it can't be told
+  from the start of an escape sequence sooner.
+- **Pastes and handoffs.** Keys typed but not yet read when the terminal
+  is handed to another program are dropped. Pastes are kept, and one that
+  was open during the handoff is marked `Lossy`.
+- **Widths.** Text is measured glyph by glyph: a character with its
+  combining marks, CJK and common emoji as two cells. Emoji joined with
+  U+200D, skin tones, flags and keycaps count as their parts, and
+  terminals disagree on some of them.
+
+See the [package documentation](https://pkg.go.dev/github.com/gokberkgunes/belgi)
+for every function and the full details.
+
+## Programs using belgi
+
+- [yurt](https://github.com/gokberkgunes/yurt), a dotfile manager
+- [gungen](https://github.com/gokberkgunes/gungen), a calendar and task manager
+
+## Testing
+
+```sh
+go test ./...
+```
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

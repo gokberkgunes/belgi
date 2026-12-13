@@ -1,4 +1,4 @@
-package belgi
+package widget
 
 // Cursor tracks selection and scrolling in a list. Index and Offset are
 // zero-based. The zero value starts at the first item.

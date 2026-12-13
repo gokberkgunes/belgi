@@ -1,4 +1,4 @@
-package belgi
+package widget
 
 import (
 	"fmt"

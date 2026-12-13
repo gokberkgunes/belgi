@@ -6,7 +6,7 @@ targets Linux terminals.
 - `github.com/gokberkgunes/belgi/term` handles raw mode, keys, bracketed paste, focus, resize,
   terminal handoff, and incremental drawing of styled text. It also exposes
   terminal capability queries and a way to place encoded sixel images.
-- `github.com/gokberkgunes/belgi` provides styled line layout, one- and two-pane
+- `github.com/gokberkgunes/belgi/widget` provides styled line layout, one- and two-pane
   frames, and a scrolling list cursor. Applications choose their own layouts,
   bindings, and event loops.
 
@@ -18,8 +18,8 @@ package main
 import (
 	"log"
 
-	"github.com/gokberkgunes/belgi"
 	"github.com/gokberkgunes/belgi/term"
+	"github.com/gokberkgunes/belgi/widget"
 )
 
 func run() error {
@@ -33,7 +33,7 @@ func run() error {
 		width, height := screen.Size()
 		title := term.Text("belgi", term.Style{Bold: true})
 		body := []term.Line{term.Text("Press q to quit.", term.Plain)}
-		if _, err := screen.Draw(belgi.Frame(width, height, 0, title, body, nil, term.Plain), 0); err != nil {
+		if _, err := screen.Draw(widget.Frame(width, height, 0, title, body, nil, term.Plain), 0); err != nil {
 			return err
 		}
 		event, err := screen.Next(0)
@@ -150,7 +150,7 @@ When a background task finishes, call `screen.Wake()` from its goroutine:
 that is safe to call from another goroutine. For text, `Clip` fits a line
 and marks a cut with "…", and `Wrap` breaks a string into lines at spaces.
 
-For text input, feed keys and pastes to a `belgi.Editor`. `Line` returns
+For text input, feed keys and pastes to a `widget.Editor`. `Line` returns
 the visible text and the cursor's column; pass that position to
 `screen.ShowCursor` so the terminal draws its own cursor there.
 

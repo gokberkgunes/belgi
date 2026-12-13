@@ -1,4 +1,4 @@
-package belgi
+package widget
 
 import (
 	"slices"
@@ -197,6 +197,7 @@ func FuzzEditor(f *testing.F) {
 	f.Add([]byte{4, 0, 12, 1, 3})              // the H3 case: mark, home, a, Line(1)
 	f.Add([]byte{0, 5, 5, 3, 11, 10, 2, 30})   // wide text, edits, a wide view
 	f.Add([]byte{40, 41, 42, 4, 4, 12, 15, 1}) // a limit, then marks
+	f.Add([]byte("9\xaa\x142000000000000"))    // once left the cursor inside a glyph
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		var e Editor
 		width := 5

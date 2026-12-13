@@ -1,5 +1,5 @@
-// Package belgi provides layout and navigation primitives for terminal UIs.
-package belgi
+// Package widget provides layout and navigation primitives for terminal UIs.
+package widget
 
 import (
 	"strings"

@@ -21,6 +21,8 @@ func TestMain(m *testing.M) {
 		helperOpen()
 	case "saturate":
 		helperSaturate()
+	case "mouse":
+		helperMouse()
 	case "suspend":
 		helperSuspend()
 	case "stop":

@@ -1,6 +1,7 @@
 package term
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 )
 
 // helperSuspend opens a session, runs a child with Run that says
@@ -31,6 +33,77 @@ func helperSuspend() {
 	}
 	fmt.Printf("HELPER-ALIVE child=%v\n", err)
 	os.Exit(0)
+}
+
+func helperMouse() {
+	t, err := Open()
+	if err != nil {
+		os.Exit(4)
+	}
+	fmt.Print("OPENED")
+	if err := t.Mouse(true); err != nil {
+		os.Exit(5)
+	}
+	if err := t.Suspend(func() error {
+		fmt.Print("HANDOFF")
+		return nil
+	}); err != nil {
+		os.Exit(6)
+	}
+	fmt.Print("RESUMED")
+	ev, err := t.Next(5 * time.Second)
+	if t.Close() != nil || err != nil || ev.Kind != EventMouse {
+		os.Exit(7)
+	}
+	fmt.Printf("MOUSE %s %d %d\n", ev.Text, ev.X, ev.Y)
+	os.Exit(0)
+}
+
+func TestMouseToggle(t *testing.T) {
+	var out bytes.Buffer
+	tm := Term{out: bufio.NewWriter(&out)}
+	for _, on := range []bool{true, false} {
+		want := "\x1b[?1003l\x1b[?1006l"
+		if on {
+			want = "\x1b[?1006h\x1b[?1003h"
+		}
+		tm.old = nil
+		if err := tm.Mouse(on); err != nil || out.Len() != 0 || tm.mouseEnabled != on {
+			t.Fatalf("handed off Mouse(%v): wrote %q, saved %v, err %v", on, out.String(), tm.mouseEnabled, err)
+		}
+		tm.old = new(term.State)
+		if err := tm.Mouse(on); err != nil || out.String() != want {
+			t.Fatalf("active Mouse(%v): wrote %q, err %v", on, out.String(), err)
+		}
+		out.Reset()
+	}
+}
+
+func TestMouseSuspend(t *testing.T) {
+	sh := startShell(t)
+	sh.send(fmt.Sprintf("BELGI_HELPER=mouse %s -test.run='^$'\n", os.Args[0]))
+	expect := func(want string) {
+		t.Helper()
+		if !sh.expect(want, 5*time.Second) {
+			t.Fatalf("waiting for %q, got %q", want, sh.out.String())
+		}
+	}
+	const on = "\x1b[?1006h\x1b[?1003h"
+	const off = "\x1b[?1003l\x1b[?1006l"
+	expect("OPENED")
+	if strings.Contains(sh.skipped, "\x1b[?1003h") {
+		t.Fatal("Open enabled mouse tracking")
+	}
+	expect(on)
+	expect(off)
+	expect("HANDOFF")
+	expect("RESUMED")
+	if !strings.Contains(sh.skipped, on) {
+		t.Fatalf("mouse tracking not restored on resume: %q", sh.skipped)
+	}
+	sh.send("\x1b[<0;5;3M")
+	expect(off)
+	expect("MOUSE left 4 2")
 }
 
 // shell is an interactive bash on a pty, for job control.

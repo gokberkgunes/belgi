@@ -67,6 +67,8 @@ type Term struct {
 	held         bool    // a partial paste opener waits, past inputDelay, for its next byte
 	ready        []Event // pastes completed while keys were dropped, for Next
 	escExpired   bool    // a lone Escape timed out: the rest of an opener may follow
+
+	mouseEnabled bool // enter restores the Mouse setting after a handoff
 }
 
 // Open enters raw mode, switches to the alternate screen, and enables
@@ -128,7 +130,11 @@ func (t *Term) enter() error {
 		return err
 	}
 	t.old = old
-	if err := t.write("\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h"); err != nil {
+	modes := "\x1b[?1049h\x1b[?25l\x1b[?1004h\x1b[?2004h"
+	if t.mouseEnabled {
+		modes += mouseOn
+	}
+	if err := t.write(modes); err != nil {
 		return errors.Join(err, t.leaveAll())
 	}
 	t.refreshSize()
@@ -199,7 +205,7 @@ func (t *Term) leaveAll() error {
 }
 
 // resetSequence undoes what enter turns on.
-const resetSequence = "\x1b[?2004l\x1b[?1004l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
+const resetSequence = "\x1b[?2004l\x1b[?1004l" + mouseOff + "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
 
 // Close restores the terminal. It may be called more than once. From
 // the moment it starts, quit signals are ignored: the program is closing.
@@ -236,7 +242,7 @@ func closeOwned(fd int, owned bool) error {
 }
 
 // Suspend restores the terminal while fn runs, then resumes the session.
-// The next draw repaints the entire screen. fn must not use the session.
+// The next draw repaints the entire screen. fn may only use Mouse and Wake.
 //
 // While fn runs, keyboard signals belong to whatever program fn starts,
 // as with a program run from a shell. Ctrl-Z stops this process together

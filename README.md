@@ -16,6 +16,7 @@ slice of styled lines that you build and hand to `Draw`.
 - Styled text: bold, dim, italic, underline, with 256-color and 24-bit
   colors.
 - Key, resize, focus, paste, timeout and wake events from one `Next` call.
+- Opt-in mouse presses, releases, wheel scrolling, drags and motion.
 - Bracketed paste: a paste arrives whole, and its text never runs as keys.
 - Job control: ctrl-z, `fg`, and running an editor or pager in the
   terminal as its own foreground job.
@@ -148,6 +149,35 @@ for {
 }
 ```
 
+### Mouse
+
+Mouse reporting is off by default. Call `screen.Mouse(true)` once before
+the event loop. While reporting is on, hold Shift while dragging to use
+the terminal's own text selection.
+
+To select a row with a left click and scroll with the wheel, add this
+block before the key check in the list example above.
+
+```go
+if ev.Kind == term.EventMouse {
+	switch ev.Text {
+	case "left":
+		row := start + ev.Y - 1 // row 0 is the top border
+		if row >= start && row < end {
+			cur.Index = row
+		}
+	case "wheel-up":
+		cur.Move("up", len(items), rows)
+	case "wheel-down":
+		cur.Move("down", len(items), rows)
+	}
+	continue
+}
+```
+
+Call `screen.Mouse(false)` to stop reports. The session automatically
+pauses reporting during a handoff and restores it on resume.
+
 ### Two panes
 
 Give `Frame` a right pane and the width of the left one, as a file
@@ -274,6 +304,7 @@ argument of `Draw` is the background for the whole screen.
 | Kind | Meaning |
 | --- | --- |
 | `EventKey` | A key. `Text` is the character, or a name: `enter`, `esc`, `tab`, `shift-tab`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `ctrl-a` to `ctrl-z`. |
+| `EventMouse` | Zero-based column `X` and row `Y`. `Text` names the button (`left`, `middle`, `right`), release or drag (e.g. `release-left`, `drag-right`), `move`, or `wheel-up`, `wheel-down`, `wheel-left`, `wheel-right`. Modifiers come first in `ctrl-alt-shift-` order. |
 | `EventPaste` | A bracketed paste, whole, in `Text` (up to 64 KiB). `Lossy` marks one that lost bytes. |
 | `EventResize` | The terminal changed size. `Size` already has the new size. |
 | `EventFocusIn`, `EventFocusOut` | The terminal window gained or lost focus. |

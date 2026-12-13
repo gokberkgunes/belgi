@@ -26,11 +26,21 @@ const (
 	EventWake
 	EventQuit
 	EventInvalid
+	EventMouse
 	pasteStart
 )
 
 // Event carries one terminal input event. Text holds the key for EventKey
 // and the semicolon-delimited parameters for EventDeviceAttributes.
+//
+// For EventMouse, X and Y are the zero-based cell column and row.
+// Text names the action. A press is "left", "middle", or "right".
+// Releases are "release-left", "release-middle", or "release-right".
+// Drags are "drag-left", "drag-middle", or "drag-right". Motion with
+// no button held is "move". Wheel events are "wheel-up", "wheel-down",
+// "wheel-left", or "wheel-right". Modifier prefixes "ctrl-", "alt-",
+// and "shift-" come first, in "ctrl-alt-shift-" order.
+//
 // EventPaste carries up to 64 KiB of UTF-8 clipboard text in Text.
 // Lossy marks a paste that lost something on the way: bytes that were
 // not UTF-8, or text past 64 KiB. EventInvalid stands for typed bytes that
@@ -44,6 +54,7 @@ type Event struct {
 	Kind  EventKind
 	Text  string
 	Lossy bool
+	X, Y  int
 }
 
 const (
@@ -537,6 +548,9 @@ func escapeEvent(prefix byte, seq string) Event {
 	}
 	if p, ok := strings.CutPrefix(seq, "6;"); ok && strings.HasSuffix(p, "t") {
 		return Event{Kind: EventCellSize, Text: strings.TrimSuffix(p, "t")}
+	}
+	if report, ok := strings.CutPrefix(seq, "<"); ok {
+		return mouseEvent(report)
 	}
 	return Event{}
 }

@@ -28,8 +28,7 @@ type Editor struct {
 // cleaned as Paste cleans it.
 func (e *Editor) SetText(s string) {
 	e.text, e.at, e.off = nil, 0, 0
-	r, _ := clean(s)
-	e.insert(r)
+	e.Paste(s)
 }
 
 // Text returns the text.
@@ -172,32 +171,20 @@ func (e *Editor) Line(width int) (line term.Line, cursor int) {
 	// long text costs no more than a short one.
 	room := width - 1 // a cell for the cursor after the last glyph
 
-	// Scroll right only as far as the cursor needs: walk back from it
-	// while the glyphs fit, but not past the current scroll position.
-	start, used := e.at, 0
+	// Walk back from the cursor to find the left edge and cursor column.
+	start := e.at
 	for start > e.off {
 		prev := e.glyphStart(start - 1)
 		w := e.glyphWidth(prev, start)
-		if used+w > room {
+		if cursor+w > room {
 			break
 		}
-		start, used = prev, used+w
+		start, cursor = prev, cursor+w
 	}
 	e.off = start
 
-	// After a deletion leaves room on the right, scroll back to fill it.
-	tail := e.cells(e.off, len(e.text), width)
-	for e.off > 0 {
-		prev := e.glyphStart(e.off - 1)
-		w := e.glyphWidth(prev, e.off)
-		if tail+w+1 > width {
-			break
-		}
-		tail, e.off = tail+w, prev
-	}
-
-	// Only the glyphs that fit are turned into the line.
-	end, shown := e.off, 0
+	// Fill the rest of the view from the cursor to the right.
+	end, shown := e.at, cursor
 	for end < len(e.text) {
 		next := e.glyphEnd(end)
 		w := e.glyphWidth(end, next)
@@ -206,21 +193,21 @@ func (e *Editor) Line(width int) (line term.Line, cursor int) {
 		}
 		end, shown = next, shown+w
 	}
+
+	// After a deletion or resize, use spare space to show earlier glyphs.
+	for end == len(e.text) && e.off > 0 {
+		prev := e.glyphStart(e.off - 1)
+		w := e.glyphWidth(prev, e.off)
+		if shown+w > room {
+			break
+		}
+		e.off = prev
+		cursor += w
+		shown += w
+	}
 	visible := term.Text(string(e.text[e.off:end]), term.Plain)
-	return Fit(visible, width), e.cells(e.off, e.at, width)
+	return Fit(visible, width), cursor
 }
 
 // glyphWidth is the width in cells of the glyph text[from:to].
 func (e *Editor) glyphWidth(from, to int) int { return term.Width(string(e.text[from:to])) }
-
-// cells is the width of text[from:to], counting only until it passes
-// limit, so it is cheap for a long text.
-func (e *Editor) cells(from, to, limit int) int {
-	n := 0
-	for i := from; i < to && n <= limit; {
-		next := e.glyphEnd(i)
-		n += e.glyphWidth(i, next)
-		i = next
-	}
-	return n
-}

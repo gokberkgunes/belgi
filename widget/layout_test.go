@@ -116,3 +116,24 @@ func BenchmarkWrapLongWord(b *testing.B) {
 		})
 	}
 }
+
+func TestFitAndClipSegments(t *testing.T) {
+	bold := term.Style{Bold: true}
+	line := term.Line{{Text: "a"}, {Text: "日b", St: bold}}
+	for _, tc := range []struct {
+		name      string
+		got, want term.Line
+	}{
+		{"plain padding", Fit(line, 2), term.Line{{Text: "a"}, {Text: " "}}},
+		{"styled gap", Clip(line, 3), term.Line{{Text: "a"}, {Text: " …", St: bold}}},
+		{"style at boundary", Clip(line, 2), term.Line{{Text: "a"}, {Text: "…", St: bold}}},
+		{"exact fit", Clip(line, 4), line},
+		{"control characters", Fit(term.Text("a\tb", bold), 3), term.Text("a  ", bold)},
+		{"empty segment", Fit(term.Line{{}, {Text: "x"}}, 1), term.Text("x", term.Plain)},
+		{"mark at boundary", Fit(term.Line{{Text: "a"}, {Text: "\u0301b", St: bold}}, 1), term.Line{{Text: "a"}, {Text: "\u0301", St: bold}}},
+	} {
+		if !reflect.DeepEqual(tc.got, tc.want) {
+			t.Errorf("%s: got %#v, want %#v", tc.name, tc.got, tc.want)
+		}
+	}
+}

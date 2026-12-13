@@ -1,6 +1,7 @@
 package term
 
 import (
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -69,26 +70,26 @@ func NextGlyph(s string) (size, width int) {
 
 // Width is how many cells a string takes once cleaned.
 func Width(s string) int {
-	n := 0
-	for s = Clean(s); len(s) > 0; {
-		size, width := NextGlyph(s)
-		n += width
-		s = s[size:]
-	}
-	return n
+	_, width := prefix(Clean(s), math.MaxInt)
+	return width
 }
 
 // Cut keeps the start of s that fits in w cells.
 func Cut(s string, w int) string {
-	n := 0
-	s = Clean(s)
+	text, _ := prefix(Clean(s), w)
+	return text
+}
+
+// prefix measures the longest prefix of cleaned text that fits in limit cells.
+func prefix(s string, limit int) (string, int) {
+	width := 0
 	for i := 0; i < len(s); {
-		size, width := NextGlyph(s[i:])
-		if n+width > w {
-			return s[:i]
+		size, w := NextGlyph(s[i:])
+		if width+w > limit {
+			return s[:i], width
 		}
-		n += width
+		width += w
 		i += size
 	}
-	return s
+	return s, width
 }

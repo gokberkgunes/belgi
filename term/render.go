@@ -62,11 +62,14 @@ type Line []Seg
 // Text makes a single-segment line.
 func Text(s string, st Style) Line { return Line{{s, st}} }
 
-// cell is one screen cell. s is "" for the right half of a wide char.
+// cell is one screen cell.
 type cell struct {
 	s  string
 	st Style
 }
+
+// A wide glyph stores its text in the first cell and leaves the second empty.
+func (c cell) continuation() bool { return c.s == "" }
 
 // sgr is the escape sequence for a style. bg fills in a default background.
 func sgr(st Style, bg Color) string {
@@ -174,7 +177,7 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 					if w == 0 { // combining mark: rides on the cell before
 						if x > 0 {
 							i := x - 1
-							if row[i].s == "" && i > 0 {
+							if row[i].continuation() && i > 0 {
 								i--
 							}
 							row[i].s += glyph
@@ -210,12 +213,12 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 		cx := -1 // where the terminal's cursor is on this row, -1 unknown
 		for x := 0; x < t.width; {
 			c := row[x]
-			if c.s == "" { // right half of a wide char drawn before
+			if c.continuation() {
 				x++
 				continue
 			}
 			w := 1
-			if x+1 < t.width && row[x+1].s == "" {
+			if x+1 < t.width && row[x+1].continuation() {
 				w = 2
 			}
 			if full || c != t.prev[y][x] || (w == 2 && row[x+1] != t.prev[y][x+1]) {

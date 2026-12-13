@@ -153,3 +153,16 @@ func TestCleanReplacesControlCharacters(t *testing.T) {
 		}
 	}
 }
+
+func TestWideCellAcrossSegments(t *testing.T) {
+	tm := &Term{width: 3, height: 1}
+	lines := []Line{{{Text: "日"}, {Text: "\u0301x"}}}
+	draw(t, tm, lines)
+	if row := tm.prev[0]; row[0].s != "日\u0301" || row[1].s != "" || row[2].s != "x" {
+		t.Fatalf("unexpected cells: %+v", row)
+	}
+	tm.Invalidate(0, 1, 1, 1)
+	if out := draw(t, tm, lines); !strings.Contains(out, "日\u0301") {
+		t.Fatalf("invalidating the second cell should redraw both: %q", out)
+	}
+}

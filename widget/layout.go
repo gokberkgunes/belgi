@@ -21,8 +21,21 @@ func Fit(line term.Line, width int) term.Line {
 	if width <= 0 {
 		return nil
 	}
+	return fit(line, width, false)
+}
+
+// Clip fits line to width cells like Fit, but ends a cut line with "…" in
+// the style of the text it replaces.
+func Clip(line term.Line, width int) term.Line {
+	if width <= 0 || Width(line) <= width {
+		return Fit(line, width)
+	}
+	return fit(line, width-1, true)
+}
+
+// remaining excludes the cell reserved for the ellipsis, if any.
+func fit(line term.Line, remaining int, ellipsis bool) term.Line {
 	var out term.Line
-	remaining := width
 	for _, seg := range line {
 		seg.Text = term.Clean(seg.Text)
 		w := term.Width(seg.Text)
@@ -30,8 +43,13 @@ func Fit(line term.Line, width int) term.Line {
 		if clipped {
 			seg.Text = term.Cut(seg.Text, remaining)
 			w = term.Width(seg.Text)
+			if ellipsis {
+				// A wide glyph can leave one unused cell before the ellipsis.
+				seg.Text += strings.Repeat(" ", remaining-w) + "…"
+				w = remaining
+			}
 		}
-		if seg.Text != "" {
+		if seg.Text != "" || ellipsis {
 			out = append(out, seg)
 			remaining -= w
 		}
@@ -43,30 +61,6 @@ func Fit(line term.Line, width int) term.Line {
 		out = append(out, term.Seg{Text: strings.Repeat(" ", remaining)})
 	}
 	return out
-}
-
-// Clip fits line to width cells like Fit, but ends a cut line with "…" in
-// the style of the text it replaces.
-func Clip(line term.Line, width int) term.Line {
-	if width <= 0 || Width(line) <= width {
-		return Fit(line, width)
-	}
-	var out term.Line
-	remaining := width - 1
-	for _, seg := range line {
-		seg.Text = term.Clean(seg.Text)
-		if w := term.Width(seg.Text); w <= remaining {
-			out = append(out, seg)
-			remaining -= w
-			continue
-		}
-		seg.Text = term.Cut(seg.Text, remaining)
-		remaining -= term.Width(seg.Text)
-		// A wide rune that did not fit leaves a cell before the ellipsis.
-		seg.Text += strings.Repeat(" ", remaining) + "…"
-		return append(out, seg)
-	}
-	return out // not reached: the line is wider than width
 }
 
 // Wrap breaks text into lines of at most width cells, at spaces where it

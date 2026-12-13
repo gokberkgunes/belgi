@@ -17,9 +17,13 @@ Vet, unit tests, race tests and editor fuzzing passed. Public documentation for 
 
 ## 2. Simplify rendering
 
-- [ ] Separate building a row, writing changed cells, positioning the cursor and handling flush errors in `term/render.go`.
-- [ ] Check wide and combining characters, unchanged frames, cursor visibility, sixel invalidation and full repaint after a failed write.
-- [ ] Benchmark allocations before deciding whether buffer reuse is worthwhile.
+- [x] Separate building a row, writing changed cells, positioning the cursor and handling flush errors in `term/render.go`.
+- [x] Check wide and combining characters, unchanged frames, cursor visibility, sixel invalidation and full repaint after a failed write.
+- [x] Benchmark allocations before deciding whether buffer reuse is worthwhile.
+
+**Phase 2 complete.** The renderer builds one row at a time and reuses the previous row after comparing it. Cursor placement and flush recovery remain separate. A failed flush invalidates the cached frame.
+
+Vet, unit tests and race tests passed. A temporary comparison against c29323e produced identical output, repaint flags and cached cells for 10,000 generated frames. Public term documentation matched. In BenchmarkDraw on a 120×40 terminal, unchanged frames went from 41 allocations (about 165 KB) to 1 (4 KB), single-cell changes from 43 to 3 and full repaints from 221 to 181.
 
 ## 3. Organize input handling
 

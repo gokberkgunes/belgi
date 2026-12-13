@@ -162,96 +162,116 @@ func (t *Term) Draw(lines []Line, bg Color) (full bool, err error) {
 	return t.draw(lines, bg)
 }
 
-func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
-	cur := make([][]cell, t.height)
-	for y := range cur {
-		row := make([]cell, t.width)
-		x := 0
-		if y < len(lines) {
-		segs:
-			for _, s := range lines[y] {
-				for text := Clean(s.Text); len(text) > 0; {
-					size, w := NextGlyph(text)
-					glyph := text[:size]
-					text = text[size:]
-					if w == 0 { // combining mark: rides on the cell before
-						if x > 0 {
-							i := x - 1
-							if row[i].continuation() && i > 0 {
-								i--
-							}
-							row[i].s += glyph
-						}
-						continue
-					}
-					if x+w > t.width {
-						break segs
-					}
-					row[x] = cell{glyph, s.St}
-					if w == 2 {
-						row[x+1] = cell{"", s.St}
-					}
-					x += w
-				}
-			}
-		}
-		for ; x < t.width; x++ {
-			row[x] = cell{" ", Plain}
-		}
-		cur[y] = row
+func (t *Term) draw(lines []Line, bg Color) (bool, error) {
+	full := t.prev == nil || t.prevBG != bg
+	if t.prev == nil {
+		t.prev = make([][]cell, t.height)
 	}
+	moved := t.writeChanges(lines, bg, full)
+	t.placeCursor(moved)
+	if err := t.flushFrame(); err != nil {
+		return false, err
+	}
+	t.prevBG = bg
+	return full, nil
+}
 
+// buildRow fills every cell, including the blank space after the text.
+func buildRow(row []cell, line Line) {
+	x, last := 0, -1
+segments:
+	for _, seg := range line {
+		for text := Clean(seg.Text); len(text) > 0; {
+			size, w := NextGlyph(text)
+			glyph := text[:size]
+			text = text[size:]
+			if w == 0 {
+				// A combining mark belongs to the start of the preceding glyph.
+				if last >= 0 {
+					row[last].s += glyph
+				}
+				continue
+			}
+			if x+w > len(row) {
+				break segments
+			}
+			last = x
+			row[x] = cell{glyph, seg.St}
+			if w == 2 {
+				row[x+1] = cell{"", seg.St}
+			}
+			x += w
+		}
+	}
+	for ; x < len(row); x++ {
+		row[x] = cell{" ", Plain}
+	}
+}
+
+// writeChanges returns whether output moved the terminal cursor.
+func (t *Term) writeChanges(lines []Line, bg Color, full bool) bool {
 	o := t.out
-	full = t.prev == nil || t.prevBG != bg
-	wrote := full
 	if full {
 		o.WriteString(t.hideCursor() + "\x1b[0m\x1b[2J")
 	}
 	var last Style
 	var styled bool
-	for y, row := range cur {
-		cx := -1 // where the terminal's cursor is on this row, -1 unknown
-		for x := 0; x < t.width; {
-			c := row[x]
+	var row []cell
+	for y, prev := range t.prev {
+		if row == nil {
+			row = make([]cell, t.width)
+		}
+		var line Line
+		if y < len(lines) {
+			line = lines[y]
+		}
+		buildRow(row, line)
+
+		cx := -1 // terminal cursor column, unknown at the start of each row
+		for x, c := range row {
 			if c.continuation() {
-				x++
 				continue
 			}
-			w := 1
-			if x+1 < t.width && row[x+1].continuation() {
-				w = 2
+			wide := x+1 < len(row) && row[x+1].continuation()
+			// Invalidation can affect either half of a wide glyph.
+			if !full && c == prev[x] && (!wide || row[x+1] == prev[x+1]) {
+				continue
 			}
-			if full || c != t.prev[y][x] || (w == 2 && row[x+1] != t.prev[y][x+1]) {
-				if !wrote {
-					o.WriteString(t.hideCursor())
-					wrote = true
-				}
-				if cx != x {
-					fmt.Fprintf(o, "\x1b[%d;%dH", y+1, x+1)
-				}
-				if !styled || c.st != last {
-					o.WriteString(sgr(c.st, bg))
-					styled, last = true, c.st
-				}
-				o.WriteString(c.s)
-				cx = x + w
+			if !styled && !full {
+				o.WriteString(t.hideCursor())
 			}
-			x += w
+			if cx != x {
+				fmt.Fprintf(o, "\x1b[%d;%dH", y+1, x+1)
+			}
+			if !styled || c.st != last {
+				o.WriteString(sgr(c.st, bg))
+				styled, last = true, c.st
+			}
+			o.WriteString(c.s)
+			cx = x + 1
+			if wide {
+				cx++
+			}
 		}
+		// Keep the new row for the next frame and reuse the old one below.
+		t.prev[y], row = row, prev
 	}
 	if styled {
 		o.WriteString("\x1b[0m")
 	}
-	t.placeCursor(wrote)
-	if err := o.Flush(); err != nil {
-		// A bufio.Writer keeps its error: start a new one, and repaint.
+	return full || styled
+}
+
+func (t *Term) flushFrame() error {
+	if err := t.out.Flush(); err != nil {
+		// A buffered writer retains its error. Discard the cached frame too,
+		// since we cannot tell which cells reached the terminal.
 		if t.outW != nil {
-			o.Reset(t.outW)
+			t.out.Reset(t.outW)
 		}
 		t.prev = nil
 		t.cursorShown = true // unknown: hide it before the next write
-		return false, err
+		return err
 	}
-	t.prev, t.prevBG = cur, bg
-	return full, nil
+	return nil
 }

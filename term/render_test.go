@@ -166,3 +166,19 @@ func TestWideCellAcrossSegments(t *testing.T) {
 		t.Fatalf("invalidating the second cell should redraw both: %q", out)
 	}
 }
+
+func TestDrawReplacesWideCells(t *testing.T) {
+	tm := &Term{width: 4, height: 2}
+	draw(t, tm, []Line{Text("日本", Plain), Text("abcd", Plain)})
+	lines := []Line{Text("xy日", Plain)}
+	out := draw(t, tm, lines)
+	if !strings.Contains(out, "xy") || !strings.Contains(out, "    ") {
+		t.Fatalf("expected narrow replacement and a blank second row: %q", out)
+	}
+	if again := draw(t, tm, lines); again != "" {
+		t.Fatalf("unchanged frame: %q", again)
+	}
+	if full, err := tm.draw(lines, Idx(2)); err != nil || !full {
+		t.Fatalf("background change: full=%t err=%v", full, err)
+	}
+}

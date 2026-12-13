@@ -102,13 +102,8 @@ func TestResizeAndWakeBothArrive(t *testing.T) {
 
 func TestQuitSignals(t *testing.T) {
 	tm, _ := session(t)
-	var p [2]int
-	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(p[0])
-	defer unix.Close(p[1])
-	tm.outFD, tm.orig = p[1], &term.State{}
+	r, w := pipePair(t)
+	tm.outFD, tm.orig = w, &term.State{}
 	exited := make(chan int, 1)
 	tm.exit = func(code int) { exited <- code }
 
@@ -135,13 +130,12 @@ func TestQuitSignals(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("a second quit signal should exit")
 	}
-	var buf [64]byte
-	if n, _ := unix.Read(p[0], buf[:]); !strings.Contains(string(buf[:n]), "\x1b[?1049l") {
-		t.Errorf("forced exit should leave the alternate screen: %q", buf[:n])
+	if out := readAll(r); !strings.Contains(out, "\x1b[?1049l") {
+		t.Errorf("forced exit should leave the alternate screen: %q", out)
 	}
 }
 
-// Plan part 6: in each of 1000 rounds, a random mix of Wake, resize
+// In each of 1000 rounds, a random mix of Wake, resize
 // and a typed key goes in at once. Each must come out exactly
 // once, with nothing extra; a watchdog catches a hang.
 func TestMixedReasonsRounds(t *testing.T) {

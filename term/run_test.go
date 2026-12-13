@@ -7,7 +7,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -30,14 +29,7 @@ func startHelperCtty(t *testing.T, ctty bool, mode string, env ...string) (*shel
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(append(os.Environ(), "BELGI_HELPER="+mode), env...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: ctty, Ctty: 0}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cmd.Process.Kill() })
+	cmd := startOnPty(t, slave, ctty, mode, env...)
 	return &shell{t: t, master: master, slave: slave, fd: int(master.Fd())}, cmd, before
 }
 
@@ -60,8 +52,7 @@ func waitHelper(t *testing.T, sh *shell, cmd *exec.Cmd) int {
 	return -1
 }
 
-// helperTTOU exits 0 if the
-// program's own SIGTTOU subscription survives Run, 3 if not.
+// helperTTOU exits 0 if the program still receives SIGTTOU after Run.
 func helperTTOU() {
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, unix.SIGTTOU)

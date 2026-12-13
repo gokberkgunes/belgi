@@ -85,7 +85,7 @@ func helperSaturate() {
 	os.Exit(1)
 }
 
-// M3: a flood of resizes while the watcher is slow must not push out a
+// A flood of resizes while the watcher is slow must not push out a
 // quit signal. In a child process, since it signals itself.
 func TestResizeFloodKeepsQuit(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
@@ -103,6 +103,7 @@ func openPty(t *testing.T) (master, slave *os.File) {
 	if err != nil {
 		t.Skip("no pty:", err)
 	}
+	t.Cleanup(func() { m.Close() })
 	if err := unix.IoctlSetPointerInt(int(m.Fd()), unix.TIOCSPTLCK, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -114,20 +115,44 @@ func openPty(t *testing.T) (master, slave *os.File) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { m.Close(); s.Close() })
+	t.Cleanup(func() { s.Close() })
 	return m, s
 }
 
-func raw(t *testing.T, slave *os.File) bool {
+// startOnPty runs a helper on a prepared terminal. The caller waits for
+// the process so tests can choose whether to drain or stall its output.
+func startOnPty(t *testing.T, slave *os.File, ctty bool, mode string, env ...string) *exec.Cmd {
 	t.Helper()
-	tio, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
-	if err != nil {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(append(os.Environ(), "BELGI_HELPER="+mode), env...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: ctty, Ctty: 0}
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	return tio.Lflag&(unix.ICANON|unix.ECHO) == 0
+	t.Cleanup(func() { cmd.Process.Kill() })
+	return cmd
 }
 
-// H5: a quit signal while Open is stuck writing to the terminal (here,
+func waitForRaw(t *testing.T, slave *os.File) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tio, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tio.Lflag&(unix.ICANON|unix.ECHO) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the helper never made the terminal raw")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A quit signal while Open is stuck writing to the terminal (here,
 // output is paused) must not leave the terminal raw.
 func TestQuitDuringOpenRestoresTerminal(t *testing.T) {
 	_, slave := openPty(t)
@@ -139,23 +164,10 @@ func TestQuitDuringOpenRestoresTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON)
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "BELGI_HELPER=open")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	cmd := startOnPty(t, slave, true, "open")
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	deadline := time.Now().Add(5 * time.Second)
-	for !raw(t, slave) {
-		if time.Now().After(deadline) {
-			cmd.Process.Kill()
-			t.Fatal("the child never made the terminal raw")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForRaw(t, slave)
 	time.Sleep(50 * time.Millisecond) // now stuck in the paused write
 	cmd.Process.Signal(unix.SIGTERM)
 	select {
@@ -177,7 +189,7 @@ func TestQuitDuringOpenRestoresTerminal(t *testing.T) {
 	}
 }
 
-// M4: quit signals still queued when Close starts must not exit the
+// Quit signals still queued when Close starts must not exit the
 // process after it. The watcher is held up (by holding the waker's lock)
 // with TERM and HUP queued, until Close has begun.
 func TestQueuedQuitAfterCloseDoesNotExit(t *testing.T) {

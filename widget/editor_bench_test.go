@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// BenchmarkEditorFirstLine is H4: the first Line after a large paste into
+// BenchmarkEditorFirstLine measures the first Line after a large paste into
 // an empty editor. The editor is new each time, so the scroll position
 // starts at 0 and Line has to find it.
 func BenchmarkEditorFirstLine(b *testing.B) {

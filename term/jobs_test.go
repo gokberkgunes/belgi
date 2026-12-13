@@ -264,16 +264,7 @@ func helperRun() {
 // goes to the child's group only, and the session can't take it for a
 // quit, however late its watcher runs.
 func TestRunKeepsKeyboardSignalsFromTheSession(t *testing.T) {
-	master, slave := openPty(t)
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "BELGI_HELPER=run")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer cmd.Process.Kill()
-	sh := &shell{t: t, master: master, slave: slave, fd: int(master.Fd())}
+	sh, cmd, _ := startHelper(t, "run")
 	if !sh.expect("HELPER-PGRP=", 5*time.Second) || !sh.expect("\n", time.Second) {
 		t.Fatal("no helper group")
 	}

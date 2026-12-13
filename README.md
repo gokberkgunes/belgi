@@ -10,16 +10,17 @@ slice of styled lines that you build and hand to `Draw`.
 
 ## Features
 
-- Raw mode and the alternate screen, restored on exit and on a crash
-  signal.
+- Raw mode and the alternate screen. Call `Close` to restore the terminal
+  on exit. See [Quitting](#behavior) for signal handling.
 - Incremental rendering: `Draw` writes only the cells that changed.
 - Styled text: bold, dim, italic, underline, with 256-color and 24-bit
   colors.
 - Key, resize, focus, paste, timeout and wake events from one `Next` call.
 - Opt-in mouse presses, releases, wheel scrolling, drags and motion.
-- Bracketed paste: a paste arrives whole, and its text never runs as keys.
-- Running an editor or pager on the terminal as its own foreground job,
-  so ctrl-c reaches it alone.
+- Bracketed paste delivers up to 64 KiB as a single event. Check
+  `Event.Lossy` before accepting text that must be exact.
+- On a controlling terminal, editors and pagers run as foreground jobs
+  so ctrl-c reaches them alone.
 - Quit signals (SIGTERM, SIGHUP, SIGINT, SIGQUIT, SIGTSTP) arrive as
   events, so the program can save before it exits.
 - No job control: a session never stops and never runs in the
@@ -98,6 +99,10 @@ a program can simply redraw after each event.
 
 ## Examples
 
+The snippets below assume an open `screen` with `defer screen.Close()`
+as in the quick start. Each loop replaces the loop in `run`. Add imports
+and application functions as needed.
+
 ### A scrolling list
 
 `Cursor` keeps the selection and the scroll position. `Move` handles
@@ -105,7 +110,7 @@ a program can simply redraw after each event.
 up and down for half a page. `Visible` returns the rows to draw.
 
 ```go
-items := []string{"alpha", "beta", "gamma" /* ... */}
+items := []string{"alpha", "beta", "gamma"}
 var cur widget.Cursor
 selected := term.Style{FG: term.Idx(0), BG: term.Idx(4)}
 
@@ -131,6 +136,9 @@ for {
 	if err != nil {
 		return err
 	}
+	if ev.Kind == term.EventQuit {
+		return nil
+	}
 	if ev.Kind != term.EventKey {
 		continue
 	}
@@ -139,9 +147,14 @@ for {
 	}
 	switch ev.Text {
 	case "enter":
-		fmt.Println(items[cur.Index]) // printed after Close
+		// Leave the alternate screen before printing the result.
+		// The deferred Close can safely run again.
+		if err := screen.Close(); err != nil {
+			return err
+		}
+		fmt.Println(items[cur.Index])
 		return nil
-	case "q":
+	case "q", "ctrl-c":
 		return nil
 	}
 }
@@ -218,6 +231,8 @@ for {
 		return err
 	}
 	switch {
+	case ev.Kind == term.EventQuit, ev.Kind == term.EventKey && ev.Text == "ctrl-c":
+		return nil
 	case ev.Kind == term.EventPaste:
 		input.Paste(ev.Text)
 	case ev.Kind == term.EventKey && ev.Text == "enter":
@@ -232,18 +247,25 @@ for {
 }
 ```
 
-`Paste` reports whether the text went in unchanged, so a passphrase
-prompt can refuse a paste that had line breaks or was cut.
+For passphrases, reject a lossy event before calling `Paste`. A false
+return from `Paste` means the editor could only accept part of the text
+or had to change it. Clear the field or block submission until the user clears it. Handle
+`EventInvalid` too, since those bytes never reach the editor.
 
 ### Running an editor
 
 `Run` hands the terminal to another program and takes it back when it
-ends. The program runs as its own foreground job, as a shell runs it, so
-ctrl-c reaches the editor alone. If the editor stops itself, as on
-ctrl-z, `Run` resumes it at once.
+ends. On a controlling terminal, the editor runs as its own foreground
+job, so ctrl-c reaches it alone. If the editor stops itself, as on
+ctrl-z, `Run` resumes it at once. Without a controlling terminal, the
+command shares the application's process group.
 
 ```go
-cmd := exec.Command(os.Getenv("EDITOR"), path)
+editor := os.Getenv("EDITOR") // a single executable name or path
+if editor == "" {
+	editor = "vi"
+}
+cmd := exec.Command(editor, path)
 cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 if err := screen.Run(cmd); err != nil {
 	return err
@@ -257,6 +279,7 @@ if err := screen.Run(cmd); err != nil {
 makes `Next` return `EventWake`, so the loop can redraw with the result.
 
 ```go
+status := "Loading…"
 results := make(chan string, 1)
 go func() {
 	results <- slowLookup()
@@ -264,13 +287,26 @@ go func() {
 }()
 
 for {
-	// draw ...
+	if _, err := screen.Draw([]term.Line{term.Text(status, term.Plain)}, 0); err != nil {
+		return err
+	}
 	ev, err := screen.Next(0)
 	if err != nil {
 		return err
 	}
-	if ev.Kind == term.EventWake {
-		status = <-results
+	switch ev.Kind {
+	case term.EventQuit:
+		return nil
+	case term.EventKey:
+		if ev.Text == "q" || ev.Text == "ctrl-c" {
+			return nil
+		}
+	case term.EventWake:
+		// Other goroutines can also wake the screen.
+		select {
+		case status = <-results:
+		default:
+		}
 	}
 }
 ```
@@ -283,7 +319,7 @@ a clock or a spinner.
 ```go
 title := term.Line{
 	{Text: "belgi ", St: term.Style{Bold: true, FG: term.Hex("#88c0d0")}},
-	{Text: "v0.3.0", St: term.Style{Dim: true}},
+	{Text: "ready", St: term.Style{Dim: true}},
 }
 footer := widget.Spread(term.Text("12 files", term.Plain), term.Text("3/12", term.Plain), w)
 ```
@@ -301,7 +337,7 @@ argument of `Draw` is the background for the whole screen.
 | --- | --- |
 | `EventKey` | A key. `Text` is the character, or a name: `enter`, `esc`, `tab`, `shift-tab`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pgup`, `pgdn`, `ctrl-a` to `ctrl-z`. |
 | `EventMouse` | Zero-based column `X` and row `Y`. `Text` names the button (`left`, `middle`, `right`), release or drag (e.g. `release-left`, `drag-right`), `move`, or `wheel-up`, `wheel-down`, `wheel-left`, `wheel-right`. Modifiers come first in `ctrl-alt-shift-` order. |
-| `EventPaste` | A bracketed paste, whole, in `Text` (up to 64 KiB). `Lossy` marks one that lost bytes. |
+| `EventPaste` | A bracketed paste in `Text` (up to 64 KiB). `Lossy` indicates invalid UTF-8, truncation or possible loss during handoff or queuing. |
 | `EventResize` | The terminal changed size. `Size` already has the new size. |
 | `EventFocusIn`, `EventFocusOut` | The terminal window gained or lost focus. |
 | `EventTimeout` | The wait given to `Next` passed. |
@@ -325,8 +361,8 @@ argument of `Draw` is the background for the whole screen.
   reading, `Draw` returns `ErrInterrupted` instead of blocking.
 - **Esc.** A lone Escape is reported after 35 ms, since it can't be told
   from the start of an escape sequence sooner.
-- **Pastes and handoffs.** Keys typed but not yet read when the terminal
-  is handed to another program are dropped. Pastes are kept, and one that
+- **Pastes and handoffs.** When `Run` hands off the terminal, belgi drops
+  keys it has buffered but has yet to deliver. Pastes are kept, and one that
   was open during the handoff is marked `Lossy`.
 - **Widths.** Text is measured glyph by glyph: a character with its
   combining marks, CJK and common emoji as two cells. Emoji joined with
@@ -340,11 +376,16 @@ for every function and the full details.
 
 - [yurt](https://github.com/gokberkgunes/yurt), a dotfile manager
 - [gungen](https://github.com/gokberkgunes/gungen), a calendar and task manager
+- `raf`, a PDF library manager
+- `isim`, a batch file renamer
 
 ## Testing
 
 ```sh
+go vet ./...
 go test ./...
+go test -race ./...
+go test -run '^$' -bench=. -benchmem ./...
 ```
 
 ## License

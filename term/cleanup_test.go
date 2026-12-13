@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -20,15 +19,15 @@ import (
 // until someone reads.
 func stalledPipe(t *testing.T) (r, w int) {
 	t.Helper()
-	var p [2]int
-	if err := unix.Pipe2(p[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { unix.Close(p[0]); unix.Close(p[1]) })
+	r, w = pipePair(t)
 	fill := make([]byte, 4096)
 	for {
-		if _, err := unix.Write(p[1], fill); err == unix.EAGAIN {
-			return p[0], p[1]
+		_, err := unix.Write(w, fill)
+		if err == unix.EAGAIN {
+			return r, w
+		}
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -160,26 +159,14 @@ func startStalled(t *testing.T, mode string) (*exec.Cmd, *os.File, *unix.Termios
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	cmd.Env = append(os.Environ(), "BELGI_HELPER="+mode)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	cmd := startOnPty(t, slave, true, mode)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	t.Cleanup(func() {
-		unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON)
-		cmd.Process.Kill()
-	})
-	for deadline := time.Now().Add(5 * time.Second); !raw(t, slave); {
-		if time.Now().After(deadline) {
-			t.Fatal("the helper never took the terminal")
-		}
-		time.Sleep(5 * time.Millisecond)
+	t.Cleanup(func() { unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOON) })
+	waitForRaw(t, slave)
+	if err := unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOOFF); err != nil {
+		t.Fatal(err)
 	}
-	unix.IoctlSetInt(int(slave.Fd()), unix.TCXONC, unix.TCOOFF)
 	time.Sleep(300 * time.Millisecond) // the draws now stall
 	return cmd, slave, before, done
 }
@@ -201,34 +188,39 @@ func restored(t *testing.T, slave *os.File, before *unix.Termios) bool {
 	return err == nil && after.Lflag == before.Lflag && after.Iflag == before.Iflag && after.Oflag == before.Oflag
 }
 
-// With output stalled, the first SIGTERM ends a program that handles
-// quits, and the terminal is restored.
-func TestFirstQuitEndsStalledProgram(t *testing.T) {
-	cmd, slave, before, done := startStalled(t, "stall")
-	cmd.Process.Signal(unix.SIGTERM)
-	if code := waitExit(t, cmd, done); code != 3 {
-		t.Fatalf("exit %d, want 3", code)
-	}
-	if !restored(t, slave, before) {
-		t.Fatal("terminal not restored")
-	}
-}
-
-// A program stuck with stalled output ends on the second quit signal,
-// with status 128 plus that signal, and the terminal restored.
-func TestSecondQuitEndsStuckProgram(t *testing.T) {
-	cmd, slave, before, done := startStalled(t, "stall-stuck")
-	cmd.Process.Signal(unix.SIGTERM)
-	time.Sleep(300 * time.Millisecond)
-	if cmd.ProcessState != nil {
-		t.Fatal("the stuck helper ended on the first signal")
-	}
-	cmd.Process.Signal(unix.SIGHUP)
-	if code := waitExit(t, cmd, done); code != 128+int(unix.SIGHUP) {
-		t.Fatalf("exit %d, want %d", code, 128+int(unix.SIGHUP))
-	}
-	if !restored(t, slave, before) {
-		t.Fatal("terminal not restored")
+// A responsive helper exits on the first signal. A stuck one needs a
+// second signal. Both must restore the terminal despite blocked output.
+func TestQuitWithStalledOutput(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		second unix.Signal
+		want   int
+	}{
+		{"stall", 0, 3},
+		{"stall-stuck", unix.SIGHUP, 128 + int(unix.SIGHUP)},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			cmd, slave, before, done := startStalled(t, tc.mode)
+			if err := cmd.Process.Signal(unix.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			if tc.second != 0 {
+				select {
+				case err := <-done:
+					t.Fatalf("helper exited after first signal: %v", err)
+				case <-time.After(300 * time.Millisecond):
+				}
+				if err := cmd.Process.Signal(tc.second); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if code := waitExit(t, cmd, done); code != tc.want {
+				t.Fatalf("exit %d, want %d", code, tc.want)
+			}
+			if !restored(t, slave, before) {
+				t.Fatal("terminal not restored")
+			}
+		})
 	}
 }
 

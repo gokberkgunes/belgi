@@ -47,9 +47,13 @@ Public term documentation matched b97e758. Vet, unit tests, race tests and bench
 
 ## 5. Improve tests and documentation
 
-- [ ] Consolidate repeated pseudo-terminal fixtures and use table-driven tests where they improve clarity.
-- [ ] Add input decoding and rendering benchmarks. Review comments and README examples against actual behavior.
-- [ ] Compare exported declarations and behavior with v0.4.0. Keep all regression coverage.
+- [x] Consolidate repeated pseudo-terminal fixtures and use table-driven tests where they improve clarity.
+- [x] Add input decoding and rendering benchmarks. Review comments and README examples against actual behavior.
+- [x] Compare exported declarations and behavior with v0.4.0. Keep all regression coverage.
+
+**Phase 5 complete.** Shared pseudo-terminal and pipe helpers now cover setup and cleanup. The stalled-output cases share a table. Six input benchmarks complement the three rendering cases from phase 2. The README examples handle quit events and explain paste loss and terminal handoff.
+
+Vet, tests, race checks and benchmarks passed. Both packages matched the public declarations in v0.4.0. The current regression suite also passed on a temporary v0.4.0 checkout after adapting the private input test fixture to the old type. All eight README Go blocks compiled with the required context and placeholder application functions. The quick start ran and restored the terminal on quit in a pseudo-terminal.
 
 ## 6. Verify consumers
 

@@ -236,7 +236,7 @@ func FuzzEditor(f *testing.F) {
 	})
 }
 
-// referenceLine is Line as it was before H4: it measures the whole text
+// referenceLine measures the whole text
 // again at every step, which is slow but plainly right. FuzzEditor checks
 // that Line gives the same result.
 func (e *Editor) referenceLine(width int) (term.Line, int) {

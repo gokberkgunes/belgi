@@ -117,7 +117,7 @@ func color(b *strings.Builder, c Color, base int) {
 // run as escape sequences, and bytes that are not valid UTF-8. A valid
 // U+FFFD is text, and stays.
 func Clean(s string) string {
-	if utf8.ValidString(s) && !strings.ContainsFunc(s, unsafe) {
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, isControl) {
 		return s
 	}
 	var b strings.Builder
@@ -129,7 +129,7 @@ func Clean(s string) string {
 			b.WriteByte('?')
 		case r == '\t':
 			b.WriteString("    ")
-		case unsafe(r):
+		case isControl(r):
 			b.WriteByte('?')
 		default:
 			b.WriteRune(r)
@@ -138,7 +138,8 @@ func Clean(s string) string {
 	return b.String()
 }
 
-func unsafe(r rune) bool { return r < 32 || r >= 127 && r < 160 }
+// isControl reports C0 controls, DEL and C1 controls.
+func isControl(r rune) bool { return r < 32 || r >= 127 && r < 160 }
 
 // Draw paints lines against bg, writing only the cells that changed.
 // Lines may be larger than the terminal: Draw drops text past the right
@@ -167,7 +168,7 @@ func (t *Term) draw(lines []Line, bg Color) (full bool, err error) {
 		segs:
 			for _, s := range lines[y] {
 				for text := Clean(s.Text); len(text) > 0; {
-					size, w := nextGlyph(text)
+					size, w := NextGlyph(text)
 					glyph := text[:size]
 					text = text[size:]
 					if w == 0 { // combining mark: rides on the cell before

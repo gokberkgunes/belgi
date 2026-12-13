@@ -82,76 +82,19 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 	if t.waker != nil {
 		fds = append(fds, unix.PollFd{Fd: int32(t.waker.fd), Events: unix.POLLIN})
 	}
-	var buf [256]byte
 	for {
 		if event, ok := t.pending(); ok {
 			return event, nil
 		}
-
-		now := time.Now()
-		pause := time.Duration(-1) // no limit
-		if len(t.ready) > 0 {      // pastes completed during a handoff or discard
+		if len(t.ready) > 0 { // pastes completed during a handoff or discard
 			event := t.ready[0]
 			t.ready = t.ready[1:]
 			return event, nil
 		}
-		for len(t.input) > 0 {
-			if t.lateOpener() {
-				break // wait for the next byte
-			}
-			if t.pasting {
-				if event := t.readPaste(); event.Kind != 0 {
-					return event, nil
-				}
-				break // a paste ends at its closer, however long that takes
-			}
-			// Two bytes or more of the opener ("\x1b[" up to "\x1b[200")
-			// never time out into Escape: nothing is reported until the
-			// next byte says what they are.
-			opening := len(t.input) >= 2 && len(t.input) < len(pasteOpener) &&
-				strings.HasPrefix(pasteOpener, string(t.input))
-			if t.held && !opening && !bytes.HasPrefix(t.input, []byte(pasteOpener)) {
-				// What was held turned out not to be a paste: Escape, as it
-				// would have been, then the rest as keys (Alt+[ then x).
-				t.held, t.partialUntil = false, time.Time{}
-				t.input = t.input[1:]
-				return key("esc"), nil
-			}
-			expired := !t.partialUntil.IsZero() && !now.Before(t.partialUntil)
-			if expired && opening {
-				t.held, expired = true, false
-			}
-			event, used := decode(t.input, expired)
-			if used == 0 {
-				if t.held {
-					break // no deadline
-				}
-				if t.partialUntil.IsZero() {
-					t.partialUntil = now.Add(inputDelay)
-				}
-				pause = t.partialUntil.Sub(now)
-				break
-			}
-			if expired && used == 1 && event == key("esc") {
-				t.escExpired = true // a lone Escape: maybe a split opener
-			}
-			t.input = t.input[used:]
-			t.partialUntil, t.held = time.Time{}, false
-			if event.Kind == pasteStart {
-				t.pasting = true
-				continue
-			}
-			if event.Kind == EventCellSize {
-				if !t.setCellSize(event.Text) {
-					continue
-				}
-				event.Text = ""
-			}
-			if event.Kind != 0 {
-				return event, nil
-			}
+		event, pause := t.decodeInput(time.Now())
+		if event.Kind != 0 {
+			return event, nil
 		}
-
 		if !deadline.IsZero() {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -165,33 +108,107 @@ func (t *Term) Next(wait time.Duration) (Event, error) {
 		if pause >= 0 {
 			ms = int((pause + time.Millisecond - 1) / time.Millisecond)
 		}
-		n, err := unix.Poll(fds, ms)
-		if err == unix.EINTR || n == 0 && err == nil {
-			continue
-		}
-		if err != nil {
+		if _, err := t.readInput(fds, ms); err != nil {
 			return Event{}, err
-		}
-		if len(fds) > 1 && fds[1].Revents&unix.POLLIN != 0 {
-			t.waker.drain() // the loop's start reports why
-		}
-		if fds[0].Revents == 0 {
-			continue
-		}
-		if fds[0].Revents&unix.POLLIN == 0 {
-			return Event{}, io.EOF
-		}
-		n, err = unix.Read(t.in, buf[:])
-		switch {
-		case err == unix.EINTR || err == unix.EAGAIN:
-		case err != nil:
-			return Event{}, err
-		case n == 0:
-			return Event{}, io.EOF
-		default:
-			t.input = append(t.input, buf[:n]...)
 		}
 	}
+}
+
+// decodeInput decodes what has been read, up to the first event to
+// report. If there is none yet, it returns how long to wait for more
+// input before an incomplete sequence times out, or -1 for no limit.
+func (t *Term) decodeInput(now time.Time) (Event, time.Duration) {
+	for len(t.input) > 0 {
+		if t.lateOpener() {
+			return Event{}, -1 // wait for the next byte
+		}
+		if t.pasting {
+			// A paste ends at its closer, however long that takes.
+			return t.readPaste(), -1
+		}
+		// Two bytes or more of the opener ("\x1b[" up to "\x1b[200")
+		// never time out into Escape: nothing is reported until the
+		// next byte says what they are.
+		opening := len(t.input) >= 2 && len(t.input) < len(pasteOpener) &&
+			strings.HasPrefix(pasteOpener, string(t.input))
+		if t.held && !opening && !bytes.HasPrefix(t.input, []byte(pasteOpener)) {
+			// What was held turned out not to be a paste: Escape, as it
+			// would have been, then the rest as keys (Alt+[ then x).
+			t.held, t.partialUntil = false, time.Time{}
+			t.input = t.input[1:]
+			return key("esc"), 0
+		}
+		expired := !t.partialUntil.IsZero() && !now.Before(t.partialUntil)
+		if expired && opening {
+			t.held, expired = true, false
+		}
+		event, used := decode(t.input, expired)
+		if used == 0 {
+			if t.held {
+				return Event{}, -1 // no deadline
+			}
+			if t.partialUntil.IsZero() {
+				t.partialUntil = now.Add(inputDelay)
+			}
+			return Event{}, t.partialUntil.Sub(now)
+		}
+		if expired && used == 1 && event == key("esc") {
+			t.escExpired = true // a lone Escape: maybe a split opener
+		}
+		t.input = t.input[used:]
+		t.partialUntil, t.held = time.Time{}, false
+		if event.Kind == pasteStart {
+			t.pasting = true
+			continue
+		}
+		if event.Kind == EventCellSize {
+			if !t.setCellSize(event.Text) {
+				continue
+			}
+			event.Text = ""
+		}
+		if event.Kind != 0 {
+			return event, 0
+		}
+	}
+	return Event{}, -1
+}
+
+// readInput waits up to ms milliseconds (-1: no limit) for input or a
+// wake, and appends what the terminal sent to t.input. It reports
+// whether the wait ran out with nothing to read. fds[0] is the terminal,
+// and fds[1], if there, the waker.
+func (t *Term) readInput(fds []unix.PollFd, ms int) (idle bool, err error) {
+	n, err := unix.Poll(fds, ms)
+	switch {
+	case err == unix.EINTR:
+		return false, nil
+	case err != nil:
+		return false, err
+	case n == 0:
+		return true, nil
+	}
+	if len(fds) > 1 && fds[1].Revents&unix.POLLIN != 0 {
+		t.waker.drain() // Next's loop reports why
+	}
+	if fds[0].Revents == 0 {
+		return false, nil
+	}
+	if fds[0].Revents&unix.POLLIN == 0 {
+		return false, io.EOF
+	}
+	var buf [4096]byte
+	n, err = unix.Read(t.in, buf[:])
+	switch {
+	case err == unix.EINTR || err == unix.EAGAIN:
+	case err != nil:
+		return false, err
+	case n == 0:
+		return false, io.EOF
+	default:
+		t.input = append(t.input, buf[:n]...)
+	}
+	return false, nil
 }
 
 // pending returns what the waker has to report, in this order: a quit, a
@@ -236,33 +253,17 @@ func (t *Term) DiscardInput() error {
 	}
 	t.partialUntil = time.Time{}
 	fds := []unix.PollFd{{Fd: int32(t.in), Events: unix.POLLIN}}
-	var buf [4096]byte
 	for {
 		if err := t.ctxErr(); err != nil {
 			return err
 		}
-		n, err := unix.Poll(fds, 100)
-		switch {
-		case err == unix.EINTR:
-			continue
-		case err != nil:
+		idle, err := t.readInput(fds, 100)
+		if err != nil {
 			return err
-		case n == 0:
-			t.dropKeys()
-			return t.ctxErr()
-		case fds[0].Revents&unix.POLLIN == 0:
-			return io.EOF
 		}
-		n, err = unix.Read(t.in, buf[:])
-		switch {
-		case err == unix.EINTR || err == unix.EAGAIN:
-		case err != nil:
-			return err
-		case n == 0:
-			return io.EOF
-		default:
-			t.input = append(t.input, buf[:n]...)
-			t.dropKeys() // keeps only paste framing, so this stays small
+		t.dropKeys() // keeps only paste framing, so the input stays small
+		if idle {
+			return t.ctxErr()
 		}
 	}
 }
@@ -311,7 +312,6 @@ const maxReady = 16
 // out. Everything else is keys, and goes. It reports whether a paste is
 // left open, its closer not yet come.
 func (t *Term) dropKeys() (open bool) {
-	opener := []byte(pasteOpener)
 	if t.lateOpener() {
 		return false
 	}
@@ -324,20 +324,13 @@ func (t *Term) dropKeys() (open bool) {
 			t.addReady(event)
 			continue
 		}
-		i := bytes.Index(t.input, opener)
+		i := bytes.Index(t.input, []byte(pasteOpener))
 		if i < 0 {
 			// Keys, but the end may be the start of a marker.
-			keep := 0
-			for n := min(len(t.input), len(opener)-1); n > 0; n-- {
-				if bytes.HasSuffix(t.input, opener[:n]) {
-					keep = n
-					break
-				}
-			}
-			t.input = t.input[len(t.input)-keep:]
+			t.input = t.input[len(t.input)-markerTail(t.input, pasteOpener):]
 			break
 		}
-		t.input, t.pasting = t.input[i+len(opener):], true
+		t.input, t.pasting = t.input[i+len(pasteOpener):], true
 	}
 	t.held = false
 	return t.pasting
@@ -383,23 +376,32 @@ func (t *Term) endPaste() Event {
 	return Event{Kind: EventPaste, Text: text, Lossy: lost}
 }
 
+// readPaste moves paste text out of t.input, and ends the paste at its
+// closer. Until the closer comes it returns the zero Event.
 func (t *Term) readPaste() Event {
-	end := []byte(pasteCloser)
-	n := bytes.Index(t.input, end)
+	n := bytes.Index(t.input, []byte(pasteCloser))
 	if n < 0 {
-		// Retain a partial delimiter for the next read.
-		left := min(len(t.input), len(end)-1)
-		for left > 0 && !bytes.HasSuffix(t.input, end[:left]) {
-			left--
-		}
-		n = len(t.input) - left
+		// Keep what may be the start of the closer for the next read.
+		n = len(t.input) - markerTail(t.input, pasteCloser)
 		t.appendPaste(t.input[:n])
 		t.input = t.input[n:]
 		return Event{}
 	}
 	t.appendPaste(t.input[:n])
-	t.input = t.input[n+len(end):]
+	t.input = t.input[n+len(pasteCloser):]
 	return t.endPaste()
+}
+
+// markerTail is how many bytes at the end of b could be the start of
+// marker, but not all of it: they must wait for the next read to say
+// what they are.
+func markerTail(b []byte, marker string) int {
+	for n := min(len(b), len(marker)-1); n > 0; n-- {
+		if bytes.HasSuffix(b, []byte(marker[:n])) {
+			return n
+		}
+	}
+	return 0
 }
 
 func (t *Term) appendPaste(b []byte) {

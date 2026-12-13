@@ -135,7 +135,8 @@ func (t *Term) enter() error {
 		modes += mouseOn
 	}
 	if err := t.write(modes); err != nil {
-		return errors.Join(err, t.leaveAll())
+		restore, display := t.leave()
+		return errors.Join(err, restore, display)
 	}
 	t.refreshSize()
 	t.prev = nil
@@ -196,12 +197,6 @@ func (t *Term) resetDisplay() error {
 		return nil
 	}
 	return err
-}
-
-// leaveAll is leave with both errors in one.
-func (t *Term) leaveAll() error {
-	restore, display := t.leave()
-	return errors.Join(restore, display)
 }
 
 // resetSequence undoes what enter turns on.

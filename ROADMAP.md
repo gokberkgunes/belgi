@@ -37,9 +37,13 @@ A new test covers incomplete UTF-8 and delayed paste openers. A temporary compar
 
 ## 4. Clarify terminal lifecycle
 
-- [ ] Review ownership, synchronization and error paths across `term.go`, `run.go`, `signals.go`, `output.go` and `wake.go`.
-- [ ] Share identical cleanup steps while preserving the different failure behavior of temporary handoff and final shutdown.
-- [ ] Check signal handling, foreground jobs, stalled output, concurrent wakes and terminal restoration.
+- [x] Review ownership, synchronization and error paths across `term.go`, `run.go`, `signals.go`, `output.go` and `wake.go`.
+- [x] Share identical cleanup steps while preserving the different failure behavior of temporary handoff and final shutdown.
+- [x] Check signal handling, foreground jobs, stalled output, concurrent wakes and terminal restoration.
+
+**Phase 4 complete.** Startup failures and shutdown share output descriptor cleanup. Normal and emergency resets share a bounded write. Both command paths restore terminal settings through one defer. A failed handoff leaves the session active. Final shutdown still releases resources after a restore failure.
+
+Public term documentation matched b97e758. Vet, unit tests, race tests and benchmarks passed. The new tests for concurrent wake and close, failed handoff and borrowed output passed 50 runs under the race detector. Rendering allocation counts matched the previous commit in a side-by-side check. Timings varied on both builds.
 
 ## 5. Improve tests and documentation
 

@@ -231,3 +231,29 @@ func TestStopSignalsWaitsForWatchers(t *testing.T) {
 		t.Fatal("stopSignals returned before its watcher handled the signal")
 	}
 }
+
+func TestWakeDuringClose(t *testing.T) {
+	w, err := newWaker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := &Term{waker: w}
+	started, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		tm.Wake()
+		close(started)
+		for range 1000 {
+			tm.Wake()
+		}
+	}()
+	<-started
+	err = tm.Close()
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.fd != -1 {
+		t.Fatal("Close left the wake descriptor open")
+	}
+}

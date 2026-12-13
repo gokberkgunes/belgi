@@ -307,3 +307,32 @@ func TestFailedCloseEndsSession(t *testing.T) {
 		t.Fatalf("second Close wrote to a reused fd: %q", data)
 	}
 }
+
+// An unsuccessful handoff leaves the session active. A final Close must
+// still reset the display once and leave borrowed output open.
+func TestRestoreFailureDuringHandoffAndClose(t *testing.T) {
+	r, w := pipePair(t)
+	tm := &Term{in: r, outFD: w, old: &term.State{}}
+	tm.input = []byte("pending")
+	if err := tm.Run(exec.Command("true")); !errors.Is(err, unix.ENOTTY) {
+		t.Fatalf("Run: got %v, want ENOTTY on a pipe", err)
+	}
+	if tm.old == nil || string(tm.input) != "pending" || readAll(r) != "" {
+		t.Fatal("failed handoff changed the session")
+	}
+	if err := tm.Close(); !errors.Is(err, unix.ENOTTY) {
+		t.Fatalf("Close: got %v, want ENOTTY", err)
+	}
+	if tm.old != nil || tm.input != nil {
+		t.Fatal("Close left the session active or input buffered")
+	}
+	if err := tm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unix.Write(w, []byte("after")); err != nil {
+		t.Fatalf("borrowed output: %v", err)
+	}
+	if got := readAll(r); got != resetSequence+"after" {
+		t.Fatalf("unexpected output %q", got)
+	}
+}

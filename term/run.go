@@ -52,13 +52,12 @@ func (t *Term) runJob(cmd *exec.Cmd) (err error) {
 	if err != nil {
 		return err
 	}
-	if _, err := t.foreground(); err == unix.ENOTTY {
-		// Not our controlling terminal: no jobs to manage.
-		return errors.Join(cmd.Run(), term.Restore(t.in, saved))
-	}
-	// Deferred calls run last first: take the terminal back, then restore
-	// its settings, which needs the terminal.
+	// Restore settings on both paths. With a controlling terminal the
+	// later defer takes the foreground back before this restore runs.
 	defer func() { err = errors.Join(err, term.Restore(t.in, saved)) }()
+	if _, err := t.foreground(); err == unix.ENOTTY {
+		return cmd.Run()
+	}
 	defer func() { err = errors.Join(err, t.giveTerminal(unix.Getpgrp())) }()
 
 	if cmd.SysProcAttr == nil {

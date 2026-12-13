@@ -9,6 +9,8 @@ import (
 
 // waker lets other goroutines interrupt Next through an eventfd. Each
 // reason has a bit in pending, so one reason cannot hide another.
+// Next and Close run on the session goroutine. Only wake can race
+// with close, so it holds a read lock until the write finishes.
 type waker struct {
 	mu      sync.RWMutex
 	fd      int // -1 after close

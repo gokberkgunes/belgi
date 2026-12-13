@@ -10,7 +10,6 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -34,25 +33,31 @@ var ErrBackground = errors.New("belgi: running in the background")
 // the signal number. A session never stops, and never runs in the
 // background.
 type Term struct {
-	in, outFD  int
-	ownsOut    bool
-	ctx        context.Context
-	out        *bufio.Writer
-	outW       io.Writer // what out writes to, to reset out after an error
-	old        *term.State
-	orig       *term.State      // the terminal before Open, for forceExit
-	sigChans   []chan os.Signal // one per kind of signal; see watchSignals
-	waker      *waker
-	quit       atomic.Int32 // the first quit signal, 0 for none
-	cancel     context.CancelFunc
-	opening    atomic.Bool    // Open has not finished
-	handingOff atomic.Bool    // Run has given the terminal to a command
-	watchers   sync.WaitGroup // the watchers, done once their channels close
-	exit       func(int)      // os.Exit; tests replace it
+	// Only a reopened output descriptor belongs to the session.
+	in, outFD int
+	ownsOut   bool
+	out       *bufio.Writer
+	outW      io.Writer // lets Draw recover after a failed flush
+	ctx       context.Context
+	cancel    context.CancelFunc
 
-	drawing sync.Mutex  // held while Draw writes
-	closing sync.Mutex  // held while restoring the terminal for good
-	closed  atomic.Bool // Close has begun: quit signals are ignored
+	// old is set while raw mode is active. orig survives command handoffs.
+	old, orig *term.State
+	waker     *waker
+	sigChans  []chan os.Signal
+	watchers  sync.WaitGroup
+	exit      func(int) // os.Exit, replaced in tests
+
+	// Signal watchers read these flags while the session goroutine runs.
+	quit       atomic.Int32 // first quit signal, zero until one arrives
+	opening    atomic.Bool
+	handingOff atomic.Bool
+	closed     atomic.Bool // Close has begun
+
+	// forceExit takes closing before trying drawing. Close releases
+	// closing before waiting for the signal watchers to finish.
+	closing sync.Mutex
+	drawing sync.Mutex
 
 	width, height         int
 	cellWidth, cellHeight int
@@ -82,35 +87,23 @@ func OpenContext(ctx context.Context) (*Term, error) {
 	if err != nil {
 		return nil, err
 	}
-	w, err := newWaker()
+	t := &Term{in: int(os.Stdin.Fd()), outFD: fd, ownsOut: owned, exit: os.Exit}
+	t.waker, err = newWaker()
 	if err != nil {
-		return nil, errors.Join(err, closeOwned(fd, owned))
+		return nil, errors.Join(err, t.closeOutput())
 	}
-	in := int(os.Stdin.Fd())
-	// The state to restore in an emergency is saved before anything
-	// changes, and signals are watched from then on: a quit signal during
-	// Open cancels its output and Open undoes what it did.
-	orig, err := term.GetState(in)
+	// Save the emergency restore state before enabling signals or raw mode.
+	t.orig, err = term.GetState(t.in)
 	if err != nil {
-		return nil, errors.Join(err, closeOwned(fd, owned), w.close())
+		return nil, errors.Join(err, t.closeOutput(), t.waker.close())
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	t := &Term{
-		in:      in,
-		outFD:   fd,
-		ownsOut: owned,
-		ctx:     ctx,
-		cancel:  cancel,
-		waker:   w,
-		orig:    orig,
-		exit:    os.Exit,
-	}
-	t.outW = outputWriter{ctx: ctx, fd: fd, stop: t.quitPending}
+	t.ctx, t.cancel = context.WithCancel(ctx)
+	t.outW = outputWriter{ctx: t.ctx, fd: fd, stop: t.quitPending}
 	t.out = bufio.NewWriterSize(t.outW, 1<<16)
 	t.opening.Store(true)
 	t.watchSignals()
 	if err := t.enter(); err != nil {
-		if t.quit.Load() != 0 {
+		if t.quitPending() {
 			err = ErrInterrupted
 		}
 		return nil, errors.Join(err, t.Close())
@@ -184,21 +177,14 @@ func (t *Term) leaveFinal() error {
 	return errors.Join(restore, display)
 }
 
-// resetDisplay writes resetSequence, giving a terminal that isn't reading
-// 150 ms. Once a quit is pending (the session's context is done), running
-// out of that time is expected, not an error.
+// A canceled session can time out while resetting a stalled terminal.
 func (t *Term) resetDisplay() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	_, err := outputWriter{ctx: ctx, fd: t.outFD}.Write([]byte(resetSequence))
-	if t.ctx != nil && t.ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
+	err := writeReset(t.outFD, resetSequence)
+	if t.ctxErr() != nil && errors.Is(err, context.DeadlineExceeded) {
 		return nil
 	}
 	return err
 }
-
-// resetSequence undoes what enter turns on.
-const resetSequence = "\x1b[?2004l\x1b[?1004l" + mouseOff + "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
 
 // Close restores the terminal. It may be called more than once. From
 // the moment it starts, quit signals are ignored: the program is closing.
@@ -209,7 +195,7 @@ func (t *Term) Close() error {
 	t.closing.Lock()
 	err := errors.Join(t.leaveFinal(), t.closeOutput())
 	t.closing.Unlock()
-	t.stopSignals() // and waits for the watcher, which needs no lock now
+	t.stopSignals()
 	if t.cancel != nil {
 		t.cancel()
 	}
@@ -217,21 +203,6 @@ func (t *Term) Close() error {
 		err = errors.Join(err, t.waker.close())
 	}
 	return err
-}
-
-func (t *Term) closeOutput() error {
-	if !t.ownsOut {
-		return nil
-	}
-	t.ownsOut = false
-	return unix.Close(t.outFD)
-}
-
-func closeOwned(fd int, owned bool) error {
-	if !owned {
-		return nil
-	}
-	return unix.Close(fd)
 }
 
 // checkForeground returns ErrBackground unless this program's process

@@ -1,7 +1,6 @@
 package term
 
 import (
-	"context"
 	"os"
 	"os/signal"
 	"time"
@@ -45,9 +44,8 @@ func (t *Term) stopSignals() {
 	t.sigChans = nil
 }
 
-// watch turns signals into wakes until signals is closed. It runs on its
-// own goroutine, so it touches only the waker and fields set before it
-// started.
+// Each watcher reads session state through atomics. Only a second quit
+// needs the closing lock to restore the terminal directly.
 func (t *Term) watch(signals <-chan os.Signal) {
 	for sig := range signals {
 		switch sig {
@@ -101,9 +99,7 @@ func (t *Term) forceExit(sig unix.Signal) {
 			break
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	_, _ = (outputWriter{ctx: ctx, fd: t.outFD}).Write([]byte("\x18" + resetSequence))
-	cancel()
+	_ = writeReset(t.outFD, "\x18"+resetSequence)
 	t.exit(128 + int(sig))
 }
 

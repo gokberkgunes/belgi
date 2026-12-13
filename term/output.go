@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,6 +28,27 @@ func outputFD(fd int) (output int, owned bool, err error) {
 		// Preserve the current offset and flags of a redirected file.
 		return fd, false, nil
 	}
+}
+
+// Release ownership even if close fails. A retry could close a reused fd.
+func (t *Term) closeOutput() error {
+	if !t.ownsOut {
+		return nil
+	}
+	t.ownsOut = false
+	return unix.Close(t.outFD)
+}
+
+// resetSequence undoes what enter turns on.
+const resetSequence = "\x1b[?2004l\x1b[?1004l" + mouseOff + "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l"
+
+// Reset directly, with a fresh deadline. The session writer may have
+// failed or been canceled, and the terminal may have stopped reading.
+func writeReset(fd int, sequence string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err := (outputWriter{ctx: ctx, fd: fd}).Write([]byte(sequence))
+	return err
 }
 
 type outputWriter struct {
